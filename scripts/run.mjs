@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process';
 import net from 'node:net';
 
-try { process.loadEnvFile('.env.local'); } catch { /* no .env.local */ }
+for (const f of ['.env.local', '.env']) try { process.loadEnvFile(f); } catch { /* file not there */ }
 const mode = process.argv[2] || 'dev';
 const appPort = +(process.env.PORT || 3000), dbPort = +(process.env.PGPORT || 5433);
 const inUse = port => new Promise(ok => { const s = net.connect(port, '127.0.0.1'); s.on('connect', () => { s.destroy(); ok(true); }); s.on('error', () => ok(false)); });

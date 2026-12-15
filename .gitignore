@@ -1,6 +1,7 @@
 node_modules
 .next
 *.db*
-.env.local
+.env*
 pgdata_backup_before_cleanup
 pgdata
+dev.log

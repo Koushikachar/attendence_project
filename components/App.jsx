@@ -32,9 +32,21 @@ const csv = (name, head, rows) => {
 export default function App() {
   const [me, setMe] = useState(undefined); // undefined = loading, null = signed out
   const [meta, setMeta] = useState({ departments: [], users: [] });
-  const [tab, setTab] = useState(null);
+  const [tab, setTab] = useState(null), [more, setMore] = useState(false);
+  const main = useRef(null);
   const [hist, setHist] = useState({ undo: [], redo: [] }), [toast, setToast] = useState(null), [rev, setRev] = useState(0);
   const keys = useRef({});
+  // Phones show table rows as cards; each cell needs its column name (CSS prints data-label).
+  useEffect(() => {
+    if (!me || !main.current) return;
+    const tag = () => main.current?.querySelectorAll('table').forEach(t => {
+      const heads = [...t.querySelectorAll('thead th')].map(h => h.textContent);
+      t.querySelectorAll('tbody tr, tfoot tr').forEach(tr => { let i = 0; for (const td of tr.cells) { const l = td.colSpan === 1 ? heads[i] || '' : ''; if (td.dataset.label !== l) td.dataset.label = l; i += td.colSpan; } });
+    });
+    tag();
+    const o = new MutationObserver(tag); o.observe(main.current, { childList: true, subtree: true });
+    return () => o.disconnect();
+  }, [me]);
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 7000); return () => clearTimeout(t); }, [toast]);
   useEffect(() => {
     const onKey = e => {
@@ -60,7 +72,7 @@ export default function App() {
   const tabs = me.role === 'worker' ? ['Today', 'My tasks', 'Leave', 'My report', 'Payslip', 'History']
     : me.role === 'manager' ? ['Dashboard', 'Today', 'Goals & tasks', 'Leave', 'Performance', 'Report', 'History']
     : ['Dashboard', 'Today', 'Goals & tasks', 'Leave', 'Performance', 'Report', 'Payslip', 'History', 'Setup'];
-  const cur = tabs.includes(tab) ? tab : tabs[0];
+  const cur = tab === 'Account' || tabs.includes(tab) ? tab : tabs[0];
   const dname = id => meta.departments.find(d => d.id === id)?.name || '';
   const ctx = { me, meta, dname, refreshMeta };
   const after = async (text, h, btn) => { setHist(h); await refreshMeta(); setRev(r => r + 1); setToast({ text, btn, at: Date.now() }); };
@@ -74,7 +86,7 @@ export default function App() {
   const redo = async () => { const r = hist.redo.at(-1); if (!r) return;
     try { await api('redo', { trash_id: r.trash_id }); await after(`Deleted ${r.label} again`, { undo: [...hist.undo, r], redo: hist.redo.slice(0, -1) }, 'Undo'); } catch (e) { setToast({ text: e.message, at: Date.now() }); } };
   keys.current = { undo, redo };
-  const View = { Dashboard, Today, 'Goals & tasks': Work, 'My tasks': Work, Report, 'My report': Report, History, Setup, Leave, Performance, Payslip }[cur];
+  const View = { Dashboard, Today, 'Goals & tasks': Work, 'My tasks': Work, Report, 'My report': Report, History, Setup, Leave, Performance, Payslip, Account }[cur];
 
   const icon = { Dashboard: 'M3 3h7v9H3zM14 3h7v5h-7zM14 12h7v9h-7zM3 16h7v5H3z', Today: 'M12 7v5l3 2M21 12a9 9 0 11-18 0 9 9 0 0118 0z',
     'Goals & tasks': 'M9 11l3 3 8-8M20 12v7a2 2 0 01-2 2H6a2 2 0 01-2-2V7a2 2 0 012-2h9', 'My tasks': 'M9 11l3 3 8-8M20 12v7a2 2 0 01-2 2H6a2 2 0 01-2-2V7a2 2 0 012-2h9',
@@ -82,14 +94,19 @@ export default function App() {
     Setup: 'M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M14 4v4M8 10v4M16 16v4',
     Leave: 'M3 21h18M5 21V8l7-5 7 5v13M9 21v-6h6v6', Performance: 'M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z',
     Payslip: 'M6 2h9l5 5v15H6zM14 2v6h6M9 13h8M9 17h8' };
+  const navBtn = t => <button key={t} className={t === cur ? 'on' : ''} aria-current={t === cur ? 'page' : undefined} onClick={() => { setTab(t); setMore(false); window.scrollTo(0, 0); }}><Ico d={icon[t]} />{t}</button>;
   return <div className="shell">
     <aside className="side">
       <div className="brand"><span className="mark"><Ico d="M5 12l4 4 10-10" /></span>Roll Call</div>
-      <nav aria-label="Sections">{tabs.map(t => <button key={t} className={t === cur ? 'on' : ''} aria-current={t === cur ? 'page' : undefined} onClick={() => setTab(t)}><Ico d={icon[t]} />{t}</button>)}</nav>
-      <div className="me"><span className="avatar" aria-hidden="true" style={{ '--av': `hsl(${[...me.name].reduce((a, ch) => a + ch.charCodeAt(0) * 7, 0) % 360} 62% 46%)` }}>{me.name.slice(0, 1).toUpperCase()}</span><div><b>{me.name}</b><span>{me.role}</span></div>
+      <nav aria-label="Sections" className={more ? 'open' : ''}>
+        {tabs.slice(0, 4).map(navBtn)}
+        <button className={`more ${tabs.indexOf(cur) > 3 ? 'on' : ''}`} aria-expanded={more} onClick={() => setMore(!more)}><Ico d="M5 12h.01M12 12h.01M19 12h.01" />More</button>
+        {tabs.slice(4).map(navBtn)}</nav>
+      {more && <div className="scrim" onClick={() => setMore(false)} />}
+      <div className="me"><button className="who" title="My account" aria-label="My account" onClick={() => setTab('Account')}><span className="avatar" aria-hidden="true" style={{ '--av': `hsl(${[...me.name].reduce((a, ch) => a + ch.charCodeAt(0) * 7, 0) % 360} 62% 46%)` }}>{me.name.slice(0, 1).toUpperCase()}</span><div><b>{me.name}</b><span>{me.role}</span></div></button>
         <button aria-label="Sign out" title="Sign out" onClick={async () => { await api('logout', {}); setMe(null); }}><Ico d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9" /></button></div>
     </aside>
-    <main className="content">
+    <main className="content" ref={main}>
       <div className="top"><h1>{cur}</h1><time>{new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}</time>
         {me.role !== 'worker' && <div className="undo noprint"><button className="b ghost sm" disabled={!hist.undo.length} onClick={undo} title="Undo (Ctrl+Z)" aria-label="Undo"><Ico d="M9 14L4 9l5-5M4 9h10.5a5.5 5.5 0 010 11H11" /></button>
           <button className="b ghost sm" disabled={!hist.redo.length} onClick={redo} title="Redo (Ctrl+Y)" aria-label="Redo"><Ico d="M15 14l5-5-5-5M20 9H9.5a5.5 5.5 0 000 11H13" /></button></div>}<Bell /></div>
@@ -151,12 +168,31 @@ function Bell() {
   const [open, setOpen] = useState(false);
   useEffect(() => { const i = setInterval(load, 60000); return () => clearInterval(i); }, [load]);
   const toggle = async () => { const o = !open; setOpen(o); if (o && d?.unread) await api('notifications/read', {}); if (!o) load(); };
+  const box = useRef(null);
+  useEffect(() => { // tap outside or Esc closes it
+    if (!open) return;
+    const off = e => { if (e.key === 'Escape' || (e.type === 'pointerdown' && !box.current?.contains(e.target))) { setOpen(false); load(); } };
+    document.addEventListener('pointerdown', off); document.addEventListener('keydown', off);
+    return () => { document.removeEventListener('pointerdown', off); document.removeEventListener('keydown', off); };
+  }, [open, load]);
   const unread = open ? 0 : d?.unread || 0;
-  return <div className="bell noprint">
+  return <div className="bell noprint" ref={box}>
     <button className="b ghost sm" aria-label={`Notifications, ${unread} unread`} aria-expanded={open} onClick={toggle}><Ico d="M6 8a6 6 0 1112 0c0 7 3 9 3 9H3s3-2 3-9M10 21a2 2 0 004 0" />{unread > 0 && <span className="badge">{unread}</span>}</button>
     {open && <div className="bell-panel" role="region" aria-label="Notifications">
       {d?.rows.length ? d.rows.map(n => <div key={n.id} className={`note ${n.is_read ? '' : 'new'}`}>{n.text}<div className="mute">{new Date(n.ts).toLocaleString()}</div></div>) : <div className="empty">No notifications yet</div>}</div>}
   </div>;
+}
+
+// ---- my account: change password
+function Account({ me }) {
+  const [f, setF] = useState({ old: '', password: '', again: '' }), [msg, setMsg] = useState(null);
+  const save = async e => { e.preventDefault();
+    if (f.password !== f.again) return setMsg({ bad: true, text: 'The two new passwords are different.' });
+    try { await api('password', { old: f.old, password: f.password }); setF({ old: '', password: '', again: '' }); setMsg({ text: 'Password changed. Other devices were signed out.' }); } catch (x) { setMsg({ bad: true, text: x.message }); } };
+  const field = (k, l, auto) => <label className="f">{l}<input type="password" required minLength={k === 'old' ? 1 : 6} autoComplete={auto} value={f[k]} onChange={e => setF({ ...f, [k]: e.target.value })} /></label>;
+  return <div className="card slip"><h2>Change password</h2><p className="mute" style={{ marginTop: 0 }}>Signed in as <b>{me.username}</b> ({me.role}).</p>
+    <form className="fields" onSubmit={save}>{field('old', 'Current password', 'current-password')}{field('password', 'New password (6+)', 'new-password')}{field('again', 'New password again', 'new-password')}<button className="b">Change password</button></form>
+    <p role="status" className={msg?.bad ? 'err' : 'mute'}>{msg?.text}</p></div>;
 }
 
 function Notices({ me }) {
@@ -454,7 +490,7 @@ function UserRow({ u, me, meta, dname, onSaved }) {
       <td><input aria-label={`WhatsApp number for ${u.name}`} placeholder="919876543210" style={{ width: 140 }} value={f.phone} onChange={e => setF({ ...f, phone: e.target.value })} /></td>
       <td><input aria-label={`Joining date for ${u.name}`} type="date" title="Joining date (leave empty to keep)" value={f.created} onChange={e => setF({ ...f, created: e.target.value })} /></td>
       <td>{dirty && <button className="b sm" onClick={save}>Save</button>}<div className="err" role="alert">{err}</div></td></>}
-    <td>{u.id !== me.id && <button className="icon-btn" aria-label={`Delete ${u.name}`} title="Delete person" onClick={() => del('user', u.id, `Delete ${u.name}? Their attendance, tasks, leave and pay records are removed too. You can undo this right after.`)}><Ico d={TRASH} /></button>}</td></tr>;
+    <td>{u.id !== me.id && <button className="icon-btn" aria-label={`Reset password for ${u.name}`} title="Reset password" onClick={async () => { const p = window.prompt(`New password for ${u.name} (6 or more characters). They will be signed out.`); if (p) try { await api('users/update', { id: u.id, password: p }); window.alert(`Password changed for ${u.name}.`); } catch (e) { window.alert(e.message); } }}><Ico d="M15 7a4 4 0 11-3.9 5L4 19v2h3v-2h2v-2h2l1.5-1.5A4 4 0 0115 7zM16 10h.01" /></button>}{u.id !== me.id && <button className="icon-btn" aria-label={`Delete ${u.name}`} title="Delete person" onClick={() => del('user', u.id, `Delete ${u.name}? Their attendance, tasks, leave and pay records are removed too. You can undo this right after.`)}><Ico d={TRASH} /></button>}</td></tr>;
 }
 
 function Setup({ me, meta, dname, refreshMeta }) {
