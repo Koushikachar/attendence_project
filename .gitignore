@@ -7,3 +7,5 @@ pgdata
 dev.log
 *.tsbuildinfo
 next-env.d.ts
+
+.vercel
