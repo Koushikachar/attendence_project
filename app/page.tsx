@@ -1,2 +1,2 @@
-import App from '../components/App.jsx';
+import App from '../components/App';
 export default function Page() { return <App />; }

@@ -2,11 +2,12 @@
   "name": "attendance-goals",
   "private": true,
   "scripts": {
-    "dev": "node scripts/run.mjs dev",
+    "dev": "node scripts/run.mts dev",
     "build": "next build",
-    "start": "node scripts/run.mjs start",
-    "db": "node scripts/db.mjs",
-    "test": "node --test lib/rules.test.mjs"
+    "start": "node scripts/run.mts start",
+    "db": "node scripts/db.mts",
+    "test": "node --test lib/rules.test.mts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.3",
@@ -15,5 +16,12 @@
     "pg": "^8.23.1",
     "react": "latest",
     "react-dom": "latest"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^7.0.2"
   }
 }

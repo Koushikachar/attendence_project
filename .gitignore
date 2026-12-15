@@ -5,3 +5,5 @@ node_modules
 pgdata_backup_before_cleanup
 pgdata
 dev.log
+*.tsbuildinfo
+next-env.d.ts

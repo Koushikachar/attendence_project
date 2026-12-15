@@ -1,52 +1,71 @@
 import crypto from 'node:crypto';
-import { all, one, run, tx, setting, clearSettingsCache, ymd, hm, pad, hhmm, hash, verify } from './db.js';
-import { windows, workDate, dayStatus, outAbs } from './rules.js';
+import { all, one, run, tx, setting, clearSettingsCache, ymd, hm, pad, hhmm, hash, verify, type Query } from './db';
+import { windows, workDate, dayStatus, outAbs, type Windows } from './rules';
+import type { DayRow, DbInfo, Goal, ItemKind, LeaveRequest, Leaves, Me, Meta, Notice, Notifications, Overview, OverviewRow, Payslip, Performance, PerformanceRow, Period, Place, Places, Recurring, Report, ReportRow, SessionUser, Shift, Summary, Task, Times, TodayRow, Trashed, UserInfo } from './types';
+
+/** Request JSON: anything can arrive, so every handler checks the fields it uses. */
+type Body = Record<string, any>;
+/** `u` is the signed-in user; only POST /api/login runs without one. */
+type Handler = (req: Request, res: { cookie?: string }, u: SessionUser, b: Body, q: URLSearchParams) => unknown;
+/** A staff row as the reports need it. */
+type Staff = Pick<UserInfo, 'id' | 'name' | 'role' | 'dept_id' | 'salary' | 'shift_id' | 'phone'> & { created: string };
+interface AttendanceRow {
+  user_id: number; date: string; check_in: string | null; check_out: string | null; leave: 'paid' | 'unpaid' | null;
+  early_reason: string | null; early_status: 'pending' | 'approved' | 'rejected' | null; has_selfie?: boolean;
+  in_lat: number | null; in_lng: number | null; in_acc: number | null; out_lat: number | null; out_lng: number | null; out_acc: number | null;
+}
+/** A handler result sent as a file download. */
+interface FileOut { __file: string; type: string; body: string }
+type Gps = Pick<Place, 'lat' | 'lng' | 'acc'>;
+declare global { var __fails: Map<string, { n: number; until: number }> | undefined }
 
 const WEEK_OFF = (process.env.WEEK_OFF ?? '0').split(',').filter(Boolean).map(Number); // 0 = Sunday holiday
 const PRIORITIES = ['very_important', 'important', 'less_important', 'optional'];
 
-const isOff = d => WEEK_OFF.includes(new Date(d + 'T00:00:00').getDay());
-const addDays = (d, n) => { const x = new Date(d + 'T00:00:00'); x.setDate(x.getDate() + n); return ymd(x); };
+const isOff = (d: string) => WEEK_OFF.includes(new Date(d + 'T00:00:00').getDay());
+const addDays = (d: string, n: number) => { const x = new Date(d + 'T00:00:00'); x.setDate(x.getDate() + n); return ymd(x); };
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 // Each person's check-in / check-out windows: their shift, else the company times.
 async function loadRules() {
-  const shifts = Object.fromEntries((await all('SELECT * FROM shifts')).map(x => [x.id, x])), times = {};
+  const shifts = new Map((await all<Shift>('SELECT * FROM shifts')).map(x => [x.id, x])), times = {} as Times;
   for (const k of TIME_KEYS) times[k] = await setting(k);
-  return u => windows(shifts[u.shift_id], times);
+  return (u: { shift_id: number | null }) => windows(u.shift_id ? shifts.get(u.shift_id) : null, times);
 }
-const ruleFor = async id => (await loadRules())((await one('SELECT shift_id FROM users WHERE id=?', id)) || {});
+const ruleFor = async (id: number) => (await loadRules())((await one<{ shift_id: number | null }>('SELECT shift_id FROM users WHERE id=?', id)) || { shift_id: null });
 
-class HttpError extends Error { constructor(code, msg) { super(msg); this.code = code; } }
-const need = (c, m) => { if (!c) throw new HttpError(400, m); };
-const allow = c => { if (!c) throw new HttpError(403, 'forbidden'); };
+class HttpError extends Error { code: number; constructor(code: number, msg: string) { super(msg); this.code = code; } }
+function need(c: unknown, m: string): asserts c { if (!c) throw new HttpError(400, m); }
+function allow(c: unknown): asserts c { if (!c) throw new HttpError(403, 'forbidden'); }
 
 // ---- sessions (stored in the DB so they survive reloads and multiple servers)
-const getSid = req => /(?:^|; )sid=([a-f0-9]+)/.exec(req.headers.get('cookie') || '')?.[1];
-async function getUser(req) {
+const getSid = (req: Request) => /(?:^|; )sid=([a-f0-9]+)/.exec(req.headers.get('cookie') || '')?.[1];
+async function getUser(req: Request): Promise<SessionUser | null> {
   const t = getSid(req);
   if (!t) return null;
-  const u = await one('SELECT u.id,u.name,u.username,u.role,u.dept_id,s.seen FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.exp>?', t, Date.now());
-  if (!u) return null;
-  if (Date.now() - u.seen > 30e3) await run('UPDATE sessions SET seen=? WHERE token=?', Date.now(), t); // heartbeat = online (online window is 2 min)
-  delete u.seen;
+  const row = await one<SessionUser & { seen: number }>('SELECT u.id,u.name,u.username,u.role,u.dept_id,s.seen FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.exp>?', t, Date.now());
+  if (!row) return null;
+  const { seen, ...u } = row;
+  if (Date.now() - seen > 30e3) await run('UPDATE sessions SET seen=? WHERE token=?', Date.now(), t); // heartbeat = online (online window is 2 min)
   return u;
 }
 const fails = (globalThis.__fails ??= new Map());
 
-async function scopeUsers(u) {
+async function scopeUsers(u: SessionUser): Promise<Staff[]> {
   const cols = 'id,name,role,dept_id,created,salary,shift_id,phone';
   if (u.role === 'admin') return all(`SELECT ${cols} FROM users WHERE role!='admin' ORDER BY name`);
   if (u.role === 'manager') return all(`SELECT ${cols} FROM users WHERE dept_id=? AND role!='admin' ORDER BY name`, u.dept_id);
   return all(`SELECT ${cols} FROM users WHERE id=?`, u.id);
 }
-const canSee = async (u, id) => (await scopeUsers(u)).some(x => x.id === id);
-const canReview = (u, t) => u.role === 'admin' || (u.role === 'manager' && u.dept_id === t.dept_id);
+const canSee = async (u: SessionUser, id: number) => (await scopeUsers(u)).some(x => x.id === id);
+
+/** Admins act on everything, managers on their own department. */
+const sameDept = (u: SessionUser, r: { dept_id: number | null }) => u.role === 'admin' || (u.role === 'manager' && u.dept_id === r.dept_id);
 
 // Count days in [from,to] for one user. Sundays are holidays; today only counts once decided. Overtime = time past shift end.
-async function summarize(user, from, to, now, rule) {
-  const recs = Object.fromEntries((await all('SELECT * FROM attendance WHERE user_id=? AND date BETWEEN ? AND ?', user.id, from, to)).map(r => [r.date, r]));
-  const s = { present: 0, half: 0, leave: 0, absent: 0, holidays: 0, working: 0, no_checkout: 0, ot_hours: 0 };
+async function summarize(user: { id: number; created: string }, from: string, to: string, now: Date, rule: Windows): Promise<Summary> {
+  const recs = Object.fromEntries<AttendanceRow | undefined>((await all<AttendanceRow>('SELECT * FROM attendance WHERE user_id=? AND date BETWEEN ? AND ?', user.id, from, to)).map(r => [r.date, r]));
+  const s = { present: 0, half: 0, leave: 0, absent: 0, holidays: 0, working: 0, no_checkout: 0, ot_hours: 0, payable: 0 };
   const today = ymd(now);
   let ot = 0;
   for (let d = from < user.created ? user.created : from; d <= to; d = addDays(d, 1)) {
@@ -56,43 +75,44 @@ async function summarize(user, from, to, now, rule) {
     s.working++; s[st]++;
     const r = recs[d];
     if (r?.check_in && !r.check_out && d < today) s.no_checkout++;
-    if (r?.check_in && r.check_out && !r.leave) ot += Math.max(0, outAbs(r, rule) - rule.outTo); // overtime = after the check-out window
+    if (r?.check_in && r.check_out && !r.leave) ot += Math.max(0, outAbs(r.check_in, r.check_out, rule) - rule.outTo); // overtime = after the check-out window
   }
   s.ot_hours = Math.round(ot / 6) / 10;
   s.payable = s.present + s.leave + s.half * 0.5;
   return s;
 }
-const otPay = async (salary, working, hours) => Math.round(working ? salary / working / +(await setting('std_hours')) * +(await setting('ot_mult')) * hours : 0);
+const otPay = async (salary: number, working: number, hours: number) => Math.round(working ? salary / working / +(await setting('std_hours')) * +(await setting('ot_mult')) * hours : 0);
 
 // distance in metres between two lat/lng points
-const metres = (a, b, c, d) => { const R = 6371000, r = x => x * Math.PI / 180, h = Math.sin(r(c - a) / 2) ** 2 + Math.cos(r(a)) * Math.cos(r(c)) * Math.sin(r(d - b) / 2) ** 2; return 2 * R * Math.asin(Math.sqrt(h)); };
+const metres = (a: number, b: number, c: number, d: number) => { const R = 6371000, r = (x: number) => x * Math.PI / 180, h = Math.sin(r(c - a) / 2) ** 2 + Math.cos(r(a)) * Math.cos(r(c)) * Math.sin(r(d - b) / 2) ** 2; return 2 * R * Math.asin(Math.sqrt(h)); };
 // Exact GPS position sent by the phone. Required for check-in and check-out; mobile data is fine.
-function position(b) {
+function position(b: Body): Gps {
   const lat = +b.lat, lng = +b.lng, acc = +b.acc;
   need(b.lat != null && b.lng != null && Math.abs(lat) <= 90 && Math.abs(lng) <= 180 && Number.isFinite(lat) && Number.isFinite(lng), 'Location is required. Allow location for this site and turn on GPS, then try again.');
   return { lat, lng, acc: Number.isFinite(acc) ? Math.round(acc) : null };
 }
-async function officeCheck(pos) {
+async function officeCheck(pos: Gps) {
   const lat = await setting('office_lat'), lng = await setting('office_lng'), r = +(await setting('office_radius'));
   if (!lat || !lng) return;
   const d = Math.round(metres(+lat, +lng, pos.lat, pos.lng));
   need(d <= r + Math.min(pos.acc || 0, 100), `You are ${d} m from the office. Check-in works within ${r} m.`);
 }
-const locs = async r => !r ? {} : {
-  in_loc: r.in_lat != null ? { lat: r.in_lat, lng: r.in_lng, acc: r.in_acc, dist: await offDist({ lat: r.in_lat, lng: r.in_lng }) } : null,
-  out_loc: r.out_lat != null ? { lat: r.out_lat, lng: r.out_lng, acc: r.out_acc, dist: await offDist({ lat: r.out_lat, lng: r.out_lng }) } : null,
+const place = async (lat: number | null, lng: number | null, acc: number | null): Promise<Place | null> => {
+  if (lat == null || lng == null) return null;
+  const olat = await setting('office_lat'), olng = await setting('office_lng');
+  return { lat, lng, acc, dist: olat && olng ? Math.round(metres(+olat, +olng, lat, lng)) : null };
 };
-const offDist = async r => { const lat = await setting('office_lat'), lng = await setting('office_lng'); return lat && lng && r ? Math.round(metres(+lat, +lng, r.lat, r.lng)) : null; };
-const notify = (uid, text) => run('INSERT INTO notifications(user_id,text) VALUES(?,?)', uid, text);
-const notifyBosses = async (deptId, text, exceptId) => { for (const x of await all("SELECT id FROM users WHERE (role='admin' OR (role='manager' AND dept_id=?)) AND id!=?", deptId, exceptId)) await notify(x.id, text); };
+const locs = async (r?: AttendanceRow): Promise<Places> => !r ? {} : { in_loc: await place(r.in_lat, r.in_lng, r.in_acc), out_loc: await place(r.out_lat, r.out_lng, r.out_acc) };
+const notify = (uid: number, text: string) => run('INSERT INTO notifications(user_id,text) VALUES(?,?)', uid, text);
+const notifyBosses = async (deptId: number | null, text: string, exceptId: number) => { for (const x of await all<{ id: number }>("SELECT id FROM users WHERE (role='admin' OR (role='manager' AND dept_id=?)) AND id!=?", deptId, exceptId)) await notify(x.id, text); };
 
 // Repeating tasks create themselves, once a day, the first time anyone loads tasks or the board.
 async function runRecurring() {
   const now = new Date(), today = ymd(now);
   if (isOff(today)) return;
   const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  for (const r of await all('SELECT * FROM recurring WHERE last_run IS NULL OR last_run<?', today)) {
-    const due = r.freq === 'daily' || (r.freq === 'weekly' && now.getDay() === r.dow) || (r.freq === 'monthly' && now.getDate() === Math.min(r.dom, lastDay));
+  for (const r of await all<Recurring>('SELECT * FROM recurring WHERE last_run IS NULL OR last_run<?', today)) {
+    const due = r.freq === 'daily' || (r.freq === 'weekly' && now.getDay() === r.dow) || (r.freq === 'monthly' && now.getDate() === Math.min(r.dom ?? 1, lastDay));
     if (!due) continue;
     if (!(await all('UPDATE recurring SET last_run=? WHERE id=? AND (last_run IS NULL OR last_run<?) RETURNING id', today, r.id, today)).length) continue;
     await run('INSERT INTO tasks(dept_id,title,assignee_id,priority,due,created_by,updated) VALUES(?,?,?,?,?,?,?)', r.dept_id, r.title, r.assignee_id, r.priority, today, r.created_by, today);
@@ -100,8 +120,8 @@ async function runRecurring() {
   }
 }
 
-const workDays = (from, to) => { let n = 0; for (let d = from; d <= to; d = addDays(d, 1)) if (!isOff(d)) n++; return n; };
-const usedPaid = async uid => (await one("SELECT COALESCE(SUM(days),0)::int AS n FROM leaves WHERE user_id=? AND type='paid' AND status IN('pending','approved') AND from_date LIKE ?", uid, ymd(new Date()).slice(0, 4) + '-%')).n;
+const workDays = (from: string, to: string) => { let n = 0; for (let d = from; d <= to; d = addDays(d, 1)) if (!isOff(d)) n++; return n; };
+const usedPaid = async (uid: number) => (await one<{ n: number }>("SELECT COALESCE(SUM(days),0)::int AS n FROM leaves WHERE user_id=? AND type='paid' AND status IN('pending','approved') AND from_date LIKE ?", uid, ymd(new Date()).slice(0, 4) + '-%'))!.n;
 
 const taskSelect = `SELECT t.id,t.dept_id,t.goal_id,t.title,t.assignee_id,t.priority,t.due,t.status,t.note,t.created_by,t.updated,(t.proof IS NOT NULL) AS has_proof, a.name AS assignee, d.name AS dept, g.title AS goal FROM tasks t
   JOIN users a ON a.id=t.assignee_id JOIN departments d ON d.id=t.dept_id LEFT JOIN goals g ON g.id=t.goal_id`;
@@ -109,8 +129,17 @@ const prioSort = `CASE t.priority WHEN 'very_important' THEN 0 WHEN 'important' 
 const upsertAtt = 'INSERT INTO attendance(user_id,date,check_in,selfie) VALUES(?,?,?,?) ON CONFLICT(user_id,date) DO UPDATE SET check_in=EXCLUDED.check_in, selfie=EXCLUDED.selfie';
 
 // ---- delete / undo / redo. A delete saves the item and everything removed with it, so undo can put it all back.
-const sameDept = (u, r) => u.role === 'admin' || (u.role === 'manager' && u.dept_id === r.dept_id);
-const KINDS = {
+interface Kind {
+  t: string;
+  label: (r: any) => string;
+  can: (u: SessionUser, r: any) => boolean;
+  /** Returns the reason when the item can't be deleted yet. */
+  block?: (q: Query, r: any) => Promise<string | false>;
+  /** Rows that point here: deleted with it, unlinked (set NULL), or dropped for good. */
+  deps?: [table: string, column: string, op?: 'unlink' | 'drop'][];
+}
+type Snapshot = [table: string, rows: Record<string, any>[]][];
+const KINDS: Record<ItemKind, Kind> = {
   task: { t: 'tasks', label: r => `task "${r.title}"`, can: sameDept },
   goal: { t: 'goals', label: r => `goal "${r.title}"`, can: sameDept, deps: [['tasks', 'goal_id', 'unlink']] },
   recurring: { t: 'recurring', label: r => `repeating task "${r.title}"`, can: sameDept },
@@ -118,22 +147,22 @@ const KINDS = {
   shift: { t: 'shifts', label: r => `shift "${r.name}"`, can: u => u.role === 'admin', deps: [['users', 'shift_id', 'unlink']] },
   adjustment: { t: 'adjustments', label: r => `${r.kind} of ${r.amount}`, can: u => u.role === 'admin' },
   department: { t: 'departments', label: r => `department "${r.name}"`, can: u => u.role === 'admin',
-    block: (q, r) => q('SELECT 1 AS x FROM users WHERE dept_id=?', r.id).then(x => x.length && 'Move or delete the people in this department first.'),
+    block: (q, r) => q('SELECT 1 AS x FROM users WHERE dept_id=?', r.id).then(x => x.length > 0 && 'Move or delete the people in this department first.'),
     deps: [['recurring', 'dept_id'], ['tasks', 'dept_id'], ['goals', 'dept_id']] },
   user: { t: 'users', label: r => `${r.name} (${r.username}) and all their records`, can: (u, r) => u.role === 'admin' && r.id !== u.id,
     deps: [['notifications', 'user_id'], ['sessions', 'user_id', 'drop'], ['attendance', 'user_id'], ['leaves', 'user_id'], ['adjustments', 'user_id'], ['recurring', 'assignee_id'], ['tasks', 'assignee_id']] },
 };
-const PK = { attendance: ['user_id', 'date'] };
+const PK: Record<string, string[]> = { attendance: ['user_id', 'date'] };
 // Remove an item (and what hangs off it) inside a transaction; returns what is needed to restore it.
-async function removeItem(q, u, kind, id) {
-  const k = KINDS[kind];
+async function removeItem(q: Query, u: SessionUser, kind: string, id: unknown) {
+  const k: Kind | undefined = Object.hasOwn(KINDS, kind) ? KINDS[kind as ItemKind] : undefined;
   need(k, 'unknown item type');
-  const [r] = await q(`SELECT * FROM ${k.t} WHERE id=?`, +id);
+  const [r] = await q(`SELECT * FROM ${k.t} WHERE id=?`, Number(id));
   need(r, 'This was already deleted.');
   allow(k.can(u, r));
   const blocked = k.block && await k.block(q, r);
-  need(!blocked, blocked);
-  const snap = [];
+  if (blocked) need(false, blocked);
+  const snap: Snapshot = [];
   for (const [t, col, op] of k.deps || []) {
     if (op !== 'drop') snap.push([t, await q(`SELECT * FROM ${t} WHERE ${col}=?`, r.id)]);
     await q(op === 'unlink' ? `UPDATE ${t} SET ${col}=NULL WHERE ${col}=?` : `DELETE FROM ${t} WHERE ${col}=?`, r.id);
@@ -143,7 +172,7 @@ async function removeItem(q, u, kind, id) {
   return { label: k.label(r), snap };
 }
 // Put rows back exactly as they were (parents first). Photos come back from their JSON form.
-async function restoreRows(q, snap) {
+async function restoreRows(q: Query, snap: Snapshot) {
   for (const [t, rows] of [...snap].reverse()) for (const r of rows) {
     const cols = Object.keys(r), pk = PK[t] || ['id'];
     const vals = cols.map(c => r[c] && r[c].type === 'Buffer' && Array.isArray(r[c].data) ? Buffer.from(r[c].data) : r[c]);
@@ -152,13 +181,13 @@ async function restoreRows(q, snap) {
   }
 }
 
-const myWindows = async u => { const r = await ruleFor(u.id); return { in_from: hhmm(r.inFrom), in_to: hhmm(r.inTo), out_from: hhmm(r.outFrom), out_to: hhmm(r.outTo) }; };
+const myWindows = async (u: SessionUser): Promise<Times> => { const r = await ruleFor(u.id); return { in_from: hhmm(r.inFrom), in_to: hhmm(r.inTo), out_from: hhmm(r.outFrom), out_to: hhmm(r.outTo) }; };
 
 const NUM_KEYS = ['pf_pct', 'esi_pct', 'tds_pct', 'prof_tax', 'leave_allowance', 'ot_mult', 'std_hours', 'office_radius'];
-const TIME_KEYS = ['in_from', 'in_to', 'out_from', 'out_to'];
+const TIME_KEYS = ['in_from', 'in_to', 'out_from', 'out_to'] as const;
 const SETTING_KEYS = ['strict_checkin', ...TIME_KEYS, 'office_lat', 'office_lng', ...NUM_KEYS];
 
-const routes = {
+const routes: Record<string, Handler> = {
   'POST /api/login': async (req, res, u, b) => {
     // Count failures per username: an address header can be faked, a username can't be dodged.
     const key = String(b.username || '').toLowerCase(), f = fails.get(key);
@@ -181,13 +210,13 @@ const routes = {
     res.cookie = 'sid=; Max-Age=0; Path=/';
     return { ok: true };
   },
-  'GET /api/me': async (req, res, u) => ({ ...u, config: { ...(await myWindows(u)), strict: (await setting('strict_checkin')) === '1', gps: !!(await setting('office_lat')) } }),
+  'GET /api/me': async (req, res, u): Promise<Me> => ({ ...u, config: { ...(await myWindows(u)), strict: (await setting('strict_checkin')) === '1', gps: !!(await setting('office_lat')) } }),
 
   'POST /api/checkin': async (req, res, u, b) => {
     allow(u.role !== 'admin');
     const now = new Date(), d = workDate(now, await ruleFor(u.id));
     need(!isOff(d), 'today is a holiday');
-    const r = await one('SELECT * FROM attendance WHERE user_id=? AND date=?', u.id, d);
+    const r = await one<AttendanceRow>('SELECT * FROM attendance WHERE user_id=? AND date=?', u.id, d);
     need(!r?.check_in, 'You already checked in today.');
     need(!r?.leave, 'you are on approved leave today');
     let selfie = null;
@@ -207,7 +236,7 @@ const routes = {
     allow(u.role !== 'admin');
     const pos = position(b);
     const now = new Date(), d = workDate(now, await ruleFor(u.id));
-    const r = await one('SELECT * FROM attendance WHERE user_id=? AND date=?', u.id, d);
+    const r = await one<AttendanceRow>('SELECT * FROM attendance WHERE user_id=? AND date=?', u.id, d);
     need(r?.check_in, 'Check in first.');
     need(!r.check_out, 'You already checked out today.');
     await run('UPDATE attendance SET check_out=?, out_lat=?, out_lng=?, out_acc=? WHERE user_id=? AND date=?', hm(now), pos.lat, pos.lng, pos.acc, u.id, d);
@@ -215,7 +244,7 @@ const routes = {
   },
   'POST /api/early': async (req, res, u, b) => {
     allow(u.role !== 'admin');
-    const d = workDate(new Date(), await ruleFor(u.id)), r = await one('SELECT * FROM attendance WHERE user_id=? AND date=?', u.id, d);
+    const d = workDate(new Date(), await ruleFor(u.id)), r = await one<AttendanceRow>('SELECT * FROM attendance WHERE user_id=? AND date=?', u.id, d);
     need(r?.check_in, 'Check in first.');
     need(!r.check_out, 'You already checked out today.');
     need(r.early_status !== 'approved', 'Already approved.');
@@ -230,19 +259,19 @@ const routes = {
     need(x, 'no such person');
     allow(x.id !== u.id && (u.role === 'admin' || (u.role === 'manager' && u.dept_id === x.dept_id)));
     const d = workDate(new Date(), await ruleFor(x.id));
-    const r = await one("SELECT * FROM attendance WHERE user_id=? AND date=? AND early_status='pending'", x.id, d);
+    const r = await one<AttendanceRow>("SELECT * FROM attendance WHERE user_id=? AND date=? AND early_status='pending'", x.id, d);
     need(r, 'No pending request.');
     await run('UPDATE attendance SET early_status=? WHERE user_id=? AND date=?', b.approve ? 'approved' : 'rejected', x.id, d);
     await notify(x.id, `Your request to leave early today was ${b.approve ? 'approved — it counts as a full day' : 'rejected'} by ${u.name}`);
     return { ok: true };
   },
-  'GET /api/today': async (req, res, u) => {
+  'GET /api/today': async (req, res, u): Promise<TodayRow[]> => {
     const now = new Date(), today = ymd(now);
     await runRecurring();
     const rules = await loadRules();
-    const on = new Set((await all('SELECT DISTINCT user_id FROM sessions WHERE exp>? AND seen>?', Date.now(), Date.now() - 120e3)).map(r => r.user_id));
-    const recs = Object.fromEntries((await all('SELECT user_id,date,check_in,check_out,leave,early_reason,early_status,in_lat,in_lng,in_acc,out_lat,out_lng,out_acc,(selfie IS NOT NULL) AS has_selfie FROM attendance WHERE date IN(?,?)', today, addDays(today, -1))).map(r => [r.user_id + r.date, r]));
-    const out = [];
+    const on = new Set((await all<{ user_id: number }>('SELECT DISTINCT user_id FROM sessions WHERE exp>? AND seen>?', Date.now(), Date.now() - 120e3)).map(r => r.user_id));
+    const recs = Object.fromEntries<AttendanceRow | undefined>((await all<AttendanceRow>('SELECT user_id,date,check_in,check_out,leave,early_reason,early_status,in_lat,in_lng,in_acc,out_lat,out_lng,out_acc,(selfie IS NOT NULL) AS has_selfie FROM attendance WHERE date IN(?,?)', today, addDays(today, -1))).map(r => [r.user_id + r.date, r]));
+    const out: TodayRow[] = [];
     for (const x of await scopeUsers(u)) {
       const d = workDate(now, rules(x)), r = recs[x.id + d];
       out.push({ id: x.id, date: d, name: x.name, dept_id: x.dept_id, phone: u.role === 'worker' ? undefined : x.phone, check_in: r?.check_in || null, check_out: r?.check_out || null, selfie: !!r?.has_selfie, early: r?.early_status ? { status: r.early_status, reason: r.early_reason } : null,
@@ -250,15 +279,15 @@ const routes = {
     }
     return out;
   },
-  'GET /api/attendance': async (req, res, u, b, q) => {
-    const uid = +q.get('user') || u.id, month = q.get('month') || ymd(new Date()).slice(0, 7);
+  'GET /api/attendance': async (req, res, u, b, q): Promise<DayRow[]> => {
+    const uid = Number(q.get('user')) || u.id, month = q.get('month') || ymd(new Date()).slice(0, 7);
     need(/^\d{4}-\d{2}$/.test(month), 'bad month');
     allow(await canSee(u, uid));
-    const target = await one('SELECT created,shift_id FROM users WHERE id=?', uid);
+    const target = (await one<Pick<Staff, 'created' | 'shift_id'>>('SELECT created,shift_id FROM users WHERE id=?', uid))!;
     const rule = (await loadRules())(target);
     const now = new Date(), today = ymd(now);
-    const recs = Object.fromEntries((await all('SELECT user_id,date,check_in,check_out,leave,early_status,in_lat,in_lng,in_acc,out_lat,out_lng,out_acc,(selfie IS NOT NULL) AS has_selfie FROM attendance WHERE user_id=? AND date LIKE ?', uid, month + '-%')).map(r => [r.date, r]));
-    const out = [], last = new Date(+month.slice(0, 4), +month.slice(5), 0).getDate();
+    const recs = Object.fromEntries<AttendanceRow | undefined>((await all<AttendanceRow>('SELECT user_id,date,check_in,check_out,leave,early_status,in_lat,in_lng,in_acc,out_lat,out_lng,out_acc,(selfie IS NOT NULL) AS has_selfie FROM attendance WHERE user_id=? AND date LIKE ?', uid, month + '-%')).map(r => [r.date, r]));
+    const out: DayRow[] = [], last = new Date(+month.slice(0, 4), +month.slice(5), 0).getDate();
     for (let i = 1; i <= last; i++) {
       const date = `${month}-${pad(i)}`;
       if (date > today || date < target.created) continue;
@@ -280,23 +309,23 @@ const routes = {
     return { ok: true };
   },
   // Last-N-days report for salary. Money shown to admin only.
-  'GET /api/report': async (req, res, u, b, q) => {
-    const days = Math.min(92, Math.max(7, +q.get('days') || 30));
+  'GET /api/report': async (req, res, u, b, q): Promise<Report> => {
+    const days = Math.min(92, Math.max(7, Number(q.get('days')) || 30));
     const now = new Date(), to = ymd(now), from = addDays(to, -(days - 1));
-    const rows = [], rules = await loadRules();
+    const rows: ReportRow[] = [], rules = await loadRules();
     for (const x of await scopeUsers(u)) {
       const s = await summarize(x, from, to, now, rules(x));
-      const row = { id: x.id, name: x.name, dept_id: x.dept_id, ...s };
+      const row: ReportRow = { id: x.id, name: x.name, dept_id: x.dept_id, ...s };
       if (u.role === 'admin') { row.salary = x.salary; row.ot_pay = await otPay(x.salary, s.working, s.ot_hours); row.pay = (s.working ? Math.round((x.salary / s.working) * s.payable) : 0) + row.ot_pay; }
       rows.push(row);
     }
     return { from, to, days, rows };
   },
 
-  'GET /api/meta': async (req, res, u) => ({
+  'GET /api/meta': async (req, res, u): Promise<Omit<Meta, 'users'> & { users: (Omit<UserInfo, 'salary'> & { salary?: number })[] }> => ({
     departments: await all('SELECT * FROM departments ORDER BY name'),
     shifts: await all('SELECT * FROM shifts ORDER BY start_time'),
-    users: u.role === 'worker' ? [] : (await all('SELECT id,name,username,role,dept_id,salary,shift_id,phone FROM users ORDER BY name'))
+    users: u.role === 'worker' ? [] : (await all<UserInfo>('SELECT id,name,username,role,dept_id,salary,shift_id,phone FROM users ORDER BY name'))
       .filter(x => u.role === 'admin' || x.dept_id === u.dept_id).map(x => u.role === 'admin' ? x : { ...x, salary: undefined }),
   }),
   'POST /api/departments': async (req, res, u, b) => {
@@ -337,7 +366,7 @@ const routes = {
   },
   // Change your own password; every other device is signed out.
   'POST /api/password': async (req, res, u, b) => {
-    const x = await one('SELECT pass FROM users WHERE id=?', u.id);
+    const x = (await one<{ pass: string }>('SELECT pass FROM users WHERE id=?', u.id))!;
     need(verify(String(b.old || ''), x.pass), 'Current password is wrong.');
     need(String(b.password || '').length >= 6, 'New password needs 6 or more characters.');
     await run('UPDATE users SET pass=? WHERE id=?', hash(String(b.password)), u.id);
@@ -351,12 +380,11 @@ const routes = {
     return { ok: true };
   },
 
-
   // ---- settings (admin)
   // Where the data lives + a full backup download (admin). No passwords or photos in the file.
-  'GET /api/dbinfo': async (req, res, u) => {
+  'GET /api/dbinfo': async (req, res, u): Promise<DbInfo> => {
     allow(u.role === 'admin');
-    const counts = {};
+    const counts: Record<string, number> = {};
     for (const t of ['users', 'departments', 'attendance', 'tasks', 'goals', 'leaves', 'notices']) counts[t] = (await one(`SELECT COUNT(*)::int AS n FROM ${t}`)).n;
     const v = (await one('SELECT version() AS v')).v.split(' ').slice(0, 2).join(' ');
     const mb = Math.round((await one('SELECT pg_database_size(current_database()) AS b')).b / 1048576 * 10) / 10;
@@ -365,17 +393,17 @@ const routes = {
   },
   'GET /api/backup': async (req, res, u) => {
     allow(u.role === 'admin');
-    const data = { exported: new Date().toISOString() };
+    const data: Record<string, unknown> = { exported: new Date().toISOString() };
     for (const t of ['departments', 'shifts', 'goals', 'recurring', 'leaves', 'adjustments', 'notices']) data[t] = await all(`SELECT * FROM ${t} ORDER BY id`);
     data.users = await all('SELECT id,name,username,role,dept_id,salary,shift_id,phone,created FROM users ORDER BY id');
     data.attendance = await all('SELECT user_id,date,check_in,check_out,leave,early_reason,early_status,in_lat,in_lng,in_acc,out_lat,out_lng,out_acc FROM attendance ORDER BY date,user_id');
     data.tasks = await all('SELECT id,dept_id,goal_id,title,assignee_id,priority,due,status,note,updated FROM tasks ORDER BY id');
     data.settings = await all("SELECT key,value FROM settings WHERE key!='office_secret'");
-    return { __file: `rollcall-backup-${ymd(new Date())}.json`, type: 'application/json', body: JSON.stringify(data, null, 1) };
+    return { __file: `rollcall-backup-${ymd(new Date())}.json`, type: 'application/json', body: JSON.stringify(data, null, 1) } satisfies FileOut;
   },
   'GET /api/settings': async (req, res, u) => {
     allow(u.role === 'admin');
-    const out = {};
+    const out: Record<string, string> = {};
     for (const k of SETTING_KEYS) out[k] = await setting(k);
     return out;
   },
@@ -392,7 +420,7 @@ const routes = {
     return { ok: true };
   },
   'GET /api/selfie': async (req, res, u, b, q) => {
-    const uid = +q.get('user'), date = q.get('date') || '';
+    const uid = Number(q.get('user')), date = q.get('date') || '';
     allow(uid === u.id || (u.role !== 'worker' && await canSee(u, uid)));
     need(DATE.test(date), 'bad date');
     const r = await one('SELECT selfie FROM attendance WHERE user_id=? AND date=?', uid, date);
@@ -401,13 +429,13 @@ const routes = {
   },
 
   // ---- leave: worker asks, department head / admin decides, approval writes into attendance
-  'GET /api/leaves': async (req, res, u) => {
+  'GET /api/leaves': async (req, res, u): Promise<Leaves> => {
     const base = 'SELECT l.*, a.name AS person, a.dept_id FROM leaves l JOIN users a ON a.id=l.user_id';
-    const rows = u.role === 'admin' ? await all(base + ' ORDER BY l.id DESC')
+    const rows: Omit<LeaveRequest, 'used'>[] = u.role === 'admin' ? await all(base + ' ORDER BY l.id DESC')
       : u.role === 'manager' ? await all(base + ' WHERE a.dept_id=? ORDER BY l.id DESC', u.dept_id)
       : await all(base + ' WHERE l.user_id=? ORDER BY l.id DESC', u.id);
     const allowance = +(await setting('leave_allowance'));
-    const out = [];
+    const out: LeaveRequest[] = [];
     for (const r of rows) out.push({ ...r, used: await usedPaid(r.user_id) });
     return { allowance, left: allowance - await usedPaid(u.id), rows: out };
   },
@@ -449,14 +477,13 @@ const routes = {
   },
 
   // ---- notice board
-  'GET /api/notices': () => all('SELECT n.*, u.name AS author FROM notices n LEFT JOIN users u ON u.id=n.created_by ORDER BY n.pinned DESC, n.id DESC LIMIT 20'),
+  'GET /api/notices': () => all<Notice>('SELECT n.*, u.name AS author FROM notices n LEFT JOIN users u ON u.id=n.created_by ORDER BY n.pinned DESC, n.id DESC LIMIT 20'),
   'POST /api/notices': async (req, res, u, b) => {
     allow(u.role !== 'worker');
     need(String(b.text || '').trim(), 'write something');
     await run('INSERT INTO notices(text,pinned,created_by,created) VALUES(?,?,?,?)', String(b.text).trim().slice(0, 500), b.pinned ? 1 : 0, u.id, ymd(new Date()));
     return { ok: true };
   },
-
 
   // ---- advances & deductions (admin records; deducted from the payslip of the month chosen)
   'GET /api/adjustments': async (req, res, u, b, q) => {
@@ -473,54 +500,52 @@ const routes = {
     return { ok: true };
   },
 
-
   // ---- payslip: admin sees anyone, a person sees their own. Pay = salary / working days in the month * payable days (+ overtime).
-  'GET /api/payslip': async (req, res, u, b, q) => {
-    const uid = +q.get('user') || u.id, month = q.get('month') || ymd(new Date()).slice(0, 7);
+  'GET /api/payslip': async (req, res, u, b, q): Promise<Payslip> => {
+    const uid = Number(q.get('user')) || u.id, month = q.get('month') || ymd(new Date()).slice(0, 7);
     need(/^\d{4}-\d{2}$/.test(month), 'bad month');
     allow(u.role === 'admin' || uid === u.id);
-    const x = await one("SELECT id,name,role,dept_id,salary,created,shift_id FROM users WHERE id=? AND role!='admin'", uid);
+    const x = await one<Staff>("SELECT id,name,role,dept_id,salary,created,shift_id FROM users WHERE id=? AND role!='admin'", uid);
     need(x, 'no such person');
     const now = new Date(), first = month + '-01', last = ymd(new Date(+month.slice(0, 4), +month.slice(5), 0));
     const s = await summarize(x, first, last < ymd(now) ? last : ymd(now), now, (await loadRules())(x));
     const monthWork = workDays(first, last);
     const base = Math.round(x.salary / monthWork * s.payable), ot = await otPay(x.salary, monthWork, s.ot_hours), gross = base + ot;
-    const pct = async k => Math.round(base * +(await setting(k)) / 100);
+    const pct = async (k: string) => Math.round(base * +(await setting(k)) / 100);
     const pf = await pct('pf_pct'), esi = await pct('esi_pct'), tds = await pct('tds_pct'), pt = base > 0 ? +(await setting('prof_tax')) : 0;
-    const adj = await all('SELECT id,kind,amount,note FROM adjustments WHERE user_id=? AND month=? ORDER BY id', x.id, month);
+    const adj = await all<Payslip['adj'][number]>('SELECT id,kind,amount,note FROM adjustments WHERE user_id=? AND month=? ORDER BY id', x.id, month);
     const adjTotal = adj.reduce((a, r) => a + r.amount, 0);
     const dept = (await one('SELECT name FROM departments WHERE id=?', x.dept_id))?.name;
     return { month, name: x.name, role: x.role, dept, salary: x.salary, monthWork, ...s, base, ot_pay: ot, gross, pf, esi, tds, pt, adj, net: gross - pf - esi - tds - pt - adjTotal, partial: last > ymd(now) };
   },
 
   // ---- performance: 50% attendance + 50% tasks finished (done / due in window), ranked per department
-  'GET /api/performance': async (req, res, u, b, q) => {
-    const days = Math.min(92, Math.max(7, +q.get('days') || 30));
+  'GET /api/performance': async (req, res, u, b, q): Promise<Performance> => {
+    const days = Math.min(92, Math.max(7, Number(q.get('days')) || 30));
     const now = new Date(), to = ymd(now), from = addDays(to, -(days - 1));
-    const rows = [], rules = await loadRules();
+    const rows: PerformanceRow[] = [], rules = await loadRules();
     for (const x of await scopeUsers(u)) {
       const s = await summarize(x, from, to, now, rules(x));
       const att = s.working ? Math.min(100, Math.round(s.payable / s.working * 100)) : null;
-      const t = await one("SELECT COUNT(*)::int AS total, COALESCE(SUM((status='done')::int),0)::int AS done FROM tasks WHERE assignee_id=? AND due BETWEEN ? AND ? AND (status='done' OR due<?)", x.id, from, to, to);
+      const t = (await one<{ total: number; done: number }>("SELECT COUNT(*)::int AS total, COALESCE(SUM((status='done')::int),0)::int AS done FROM tasks WHERE assignee_id=? AND due BETWEEN ? AND ? AND (status='done' OR due<?)", x.id, from, to, to))!;
       const tasks = t.total ? Math.round(t.done / t.total * 100) : null;
       const parts = [att, tasks].filter(v => v !== null);
-      rows.push({ id: x.id, name: x.name, dept_id: x.dept_id, att, tasks, task_total: t.total, task_done: t.done, score: parts.length ? Math.round(parts.reduce((a, v) => a + v, 0) / parts.length) : null });
+      rows.push({ id: x.id, name: x.name, dept_id: x.dept_id, att, tasks, task_total: t.total, task_done: t.done, score: parts.length ? Math.round(parts.reduce((a, v) => a + v, 0) / parts.length) : null, rank: null });
     }
-    const rank = {};
-    rows.sort((a, b) => (b.score ?? -1) - (a.score ?? -1)).forEach(r => { rank[r.dept_id] = (rank[r.dept_id] || 0) + 1; r.rank = r.score === null ? null : rank[r.dept_id]; });
+    const rank = new Map<number | null, number>();
+    rows.sort((a, b) => (b.score ?? -1) - (a.score ?? -1)).forEach(r => { const n = (rank.get(r.dept_id) || 0) + 1; rank.set(r.dept_id, n); r.rank = r.score === null ? null : n; });
     return { from, to, rows };
   },
 
-  // goals: department + time period; progress comes from their tasks
   // Attendance + tasks per person for today, this week (from Monday) or this month.
-  'GET /api/overview': async (req, res, u, b, q) => {
+  'GET /api/overview': async (req, res, u, b, q): Promise<Overview> => {
     allow(u.role !== 'worker');
-    const period = ['day', 'week', 'month'].includes(q.get('period')) ? q.get('period') : 'day';
+    const asked = q.get('period'), period: Period = asked === 'week' || asked === 'month' ? asked : 'day';
     const now = new Date(), to = ymd(now);
     const from = period === 'day' ? to : period === 'week' ? addDays(to, -((now.getDay() + 6) % 7)) : to.slice(0, 8) + '01';
-    const tasks = await all(`SELECT assignee_id, status, COUNT(*)::int AS n, COALESCE(SUM((due < ? AND status IN('open','not_done'))::int),0)::int AS overdue
+    const tasks = await all<{ assignee_id: number; status: Task['status']; n: number; overdue: number }>(`SELECT assignee_id, status, COUNT(*)::int AS n, COALESCE(SUM((due < ? AND status IN('open','not_done'))::int),0)::int AS overdue
       FROM tasks WHERE (due BETWEEN ? AND ?) OR (updated BETWEEN ? AND ?) OR (status IN('open','not_done','submitted') AND due < ?) GROUP BY assignee_id, status`, to, from, to, from, to, to);
-    const rules = await loadRules(), rows = [];
+    const rules = await loadRules(), rows: OverviewRow[] = [];
     for (const x of await scopeUsers(u)) {
       const s = await summarize(x, from, to, now, rules(x));
       const t = { open: 0, submitted: 0, done: 0, not_done: 0, overdue: 0 };
@@ -530,7 +555,8 @@ const routes = {
     return { period, from, to, rows };
   },
 
-  'GET /api/goals': async (req, res, u) => {
+  // goals: department + time period; progress comes from their tasks
+  'GET /api/goals': async (req, res, u): Promise<Goal[]> => {
     const base = `SELECT g.*, d.name AS dept,
       (SELECT COUNT(*)::int FROM tasks WHERE goal_id=g.id) AS total,
       (SELECT COUNT(*)::int FROM tasks WHERE goal_id=g.id AND status='done') AS done,
@@ -551,7 +577,7 @@ const routes = {
     return { ok: true };
   },
 
-  'GET /api/tasks': async (req, res, u) => {
+  'GET /api/tasks': async (req, res, u): Promise<Task[]> => {
     await runRecurring();
     if (u.role === 'admin') return all(`${taskSelect} ORDER BY ${prioSort}, t.due`);
     if (u.role === 'manager') return all(`${taskSelect} WHERE t.dept_id=? ORDER BY ${prioSort}, t.due`, u.dept_id);
@@ -565,7 +591,7 @@ const routes = {
     need(a, 'pick assignee');
     allow(u.role === 'admin' || a.dept_id === u.dept_id);
     need(!b.due || DATE.test(b.due), 'bad due date');
-    let goal = null;
+    let goal: Pick<Goal, 'id' | 'dept_id' | 'end_date'> | undefined;
     if (b.goal_id) { goal = await one('SELECT * FROM goals WHERE id=?', +b.goal_id); need(goal && goal.dept_id === a.dept_id, 'goal belongs to another department'); }
     await run('INSERT INTO tasks(dept_id,goal_id,title,assignee_id,priority,due,created_by,updated) VALUES(?,?,?,?,?,?,?,?)',
       a.dept_id, goal?.id ?? null, b.title.trim(), a.id, b.priority, b.due || goal?.end_date || null, u.id, ymd(new Date()));
@@ -573,7 +599,7 @@ const routes = {
     return { ok: true };
   },
   'POST /api/tasks/submit': async (req, res, u, b) => {
-    const t = await one('SELECT * FROM tasks WHERE id=?', +b.id);
+    const t = await one<Task>('SELECT * FROM tasks WHERE id=?', +b.id);
     need(t, 'no such task'); allow(t.assignee_id === u.id);
     need(t.status === 'open' || t.status === 'not_done', 'cannot submit now');
     let proof = null;
@@ -587,8 +613,8 @@ const routes = {
     return { ok: true };
   },
   'POST /api/tasks/review': async (req, res, u, b) => {
-    const t = await one('SELECT * FROM tasks WHERE id=?', +b.id);
-    need(t, 'no such task'); allow(canReview(u, t));
+    const t = await one<Task>('SELECT * FROM tasks WHERE id=?', +b.id);
+    need(t, 'no such task'); allow(sameDept(u, t));
     need(t.status === 'submitted', 'not submitted');
     need(typeof b.done === 'boolean', 'done must be true/false');
     await run('UPDATE tasks SET status=?, note=?, updated=? WHERE id=?', b.done ? 'done' : 'not_done', String(b.note || '').slice(0, 300), ymd(new Date()), t.id);
@@ -596,14 +622,14 @@ const routes = {
     return { ok: true };
   },
   'GET /api/proof': async (req, res, u, b, q) => {
-    const t = await one('SELECT dept_id,assignee_id,proof FROM tasks WHERE id=?', +q.get('id'));
+    const t = await one<{ dept_id: number; assignee_id: number; proof: Uint8Array | null }>('SELECT dept_id,assignee_id,proof FROM tasks WHERE id=?', Number(q.get('id')));
     need(t?.proof, 'no proof');
-    allow(t.assignee_id === u.id || canReview(u, t));
+    allow(t.assignee_id === u.id || sameDept(u, t));
     return Buffer.from(t.proof);
   },
 
   // ---- repeating tasks
-  'GET /api/recurring': async (req, res, u) => {
+  'GET /api/recurring': async (req, res, u): Promise<Recurring[]> => {
     allow(u.role !== 'worker');
     const base = 'SELECT r.*, a.name AS assignee, d.name AS dept FROM recurring r JOIN users a ON a.id=r.assignee_id JOIN departments d ON d.id=r.dept_id';
     return u.role === 'admin' ? all(base + ' ORDER BY r.id DESC') : all(base + ' WHERE r.dept_id=? ORDER BY r.id DESC', u.dept_id);
@@ -620,13 +646,12 @@ const routes = {
     return { ok: true };
   },
 
-
-  'POST /api/delete': async (req, res, u, b) => tx(async q => {
+  'POST /api/delete': async (req, res, u, b): Promise<Trashed> => tx(async q => {
     const { label, snap } = await removeItem(q, u, String(b.kind), b.id);
     const [t] = await q('INSERT INTO trash(kind,item_id,label,data,by_user) VALUES(?,?,?,?,?) RETURNING id', b.kind, +b.id, label, JSON.stringify(snap), u.id);
     return { trash_id: t.id, label };
   }),
-  'POST /api/undo': async (req, res, u, b) => tx(async q => {
+  'POST /api/undo': async (req, res, u, b): Promise<Trashed> => tx(async q => {
     const [t] = await q('SELECT * FROM trash WHERE id=? FOR UPDATE', +b.trash_id);
     need(t && t.state === 'deleted', 'Nothing to undo.');
     allow(t.by_user === u.id || u.role === 'admin');
@@ -634,7 +659,7 @@ const routes = {
     await q("UPDATE trash SET state='restored' WHERE id=?", t.id);
     return { trash_id: t.id, label: t.label };
   }),
-  'POST /api/redo': async (req, res, u, b) => tx(async q => {
+  'POST /api/redo': async (req, res, u, b): Promise<Trashed> => tx(async q => {
     const [t] = await q('SELECT * FROM trash WHERE id=? FOR UPDATE', +b.trash_id);
     need(t && t.state === 'restored', 'Nothing to redo.');
     allow(t.by_user === u.id || u.role === 'admin');
@@ -644,39 +669,41 @@ const routes = {
   }),
 
   // ---- notifications (bell)
-  'GET /api/notifications': async (req, res, u) => ({
-    unread: (await one('SELECT COUNT(*)::int AS n FROM notifications WHERE user_id=? AND NOT is_read', u.id)).n,
+  'GET /api/notifications': async (req, res, u): Promise<Notifications> => ({
+    unread: (await one<{ n: number }>('SELECT COUNT(*)::int AS n FROM notifications WHERE user_id=? AND NOT is_read', u.id))!.n,
     rows: await all('SELECT id,text,is_read,(extract(epoch from created)*1000)::float8 AS ts FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 25', u.id),
   }),
   'POST /api/notifications/read': async (req, res, u) => { await run('UPDATE notifications SET is_read=true WHERE user_id=?', u.id); return { ok: true }; },
 };
 
-export async function handle(req, pathStr) {
+export async function handle(req: Request, pathStr: string): Promise<Response> {
   const url = new URL(req.url);
   const route = `${req.method} /api/${pathStr}`;
-  const res = {};
-  let status = 200, out;
+  const res: { cookie?: string } = {};
+  let status = 200, out: unknown;
   try {
-    const h = routes[route];
+    const h: Handler | undefined = Object.hasOwn(routes, route) ? routes[route] : undefined;
     if (!h) throw new HttpError(404, 'not found');
     const u = await getUser(req);
     if (!u && route !== 'POST /api/login') throw new HttpError(401, 'login required');
-    let b = {};
+    let b: Body = {};
     if (req.method === 'POST') {
       need((req.headers.get('content-type') || '').startsWith('application/json'), 'json only');
       const s = await req.text();
       if (s.length > 3e5) throw new HttpError(413, 'too big');
       try { b = JSON.parse(s || '{}'); } catch { throw new HttpError(400, 'bad json'); }
     }
-    out = await h(req, res, u, b, url.searchParams);
+    out = await h(req, res, u as SessionUser, b, url.searchParams); // null only for login, which ignores it
   } catch (e) {
     if (!(e instanceof HttpError)) console.error(e);
-    const down = ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', '57P01'].includes(e.code) || /DATABASE_URL/.test(e.message || '');
+    const err = e as { code?: unknown; message?: string };
+    const down = ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', '57P01'].includes(String(err.code)) || /DATABASE_URL/.test(err.message || '');
     status = e instanceof HttpError ? e.code : down ? 503 : 500;
     out = { error: e instanceof HttpError ? e.message : down ? 'The database is not reachable. Restart the app with: npm run dev' : 'server error' };
   }
-  if (out?.__file) return new Response(out.body, { headers: { 'Content-Type': out.type, 'Content-Disposition': `attachment; filename="${out.__file}"`, 'Cache-Control': 'no-store' } });
-  if (Buffer.isBuffer(out)) return new Response(out, { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=3600' } });
+  const file = out as FileOut | null;
+  if (file?.__file) return new Response(file.body, { headers: { 'Content-Type': file.type, 'Content-Disposition': `attachment; filename="${file.__file}"`, 'Cache-Control': 'no-store' } });
+  if (Buffer.isBuffer(out)) return new Response(new Uint8Array(out), { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=3600' } });
   const headers = new Headers({ 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
   if (res.cookie) headers.append('Set-Cookie', res.cookie);
   return new Response(JSON.stringify(out), { status, headers });

@@ -2,17 +2,22 @@
 // put DATABASE_URL in .env.local to use a hosted Postgres instead (Neon).
 import crypto from 'node:crypto';
 import pg from 'pg';
-import { ymd } from './rules.js';
+import { ymd } from './rules';
+
+/** Runs SQL with ? placeholders and returns the rows. */
+export type Query = <T = any>(sql: string, ...p: unknown[]) => Promise<T[]>;
+interface Conn { pool: pg.Pool; query: (t: string, p?: unknown[]) => Promise<pg.QueryResult>; exec: (t: string) => Promise<unknown> }
+declare global { var __attConn: Promise<Conn> | undefined } // one pool per server, also across dev reloads
 
 // Dates/times are company-local even on a UTC cloud server (Vercel).
 process.env.TZ = process.env.APP_TZ || 'Asia/Kolkata';
 
-export { pad, ymd, hm, mins, hhmm } from './rules.js';
+export { pad, ymd, hm, mins, hhmm } from './rules';
 
-export function hash(pw, salt = crypto.randomBytes(16).toString('hex')) {
+export function hash(pw: string, salt = crypto.randomBytes(16).toString('hex')) {
   return salt + ':' + crypto.scryptSync(pw, salt, 64).toString('hex');
 }
-export function verify(pw, stored) {
+export function verify(pw: string, stored: string) {
   const [salt, h] = stored.split(':');
   return crypto.timingSafeEqual(Buffer.from(h, 'hex'), crypto.scryptSync(pw, salt, 64));
 }
@@ -54,7 +59,7 @@ CREATE TABLE IF NOT EXISTS trash(id SERIAL PRIMARY KEY, kind TEXT NOT NULL, item
 CREATE TABLE IF NOT EXISTS notices(id SERIAL PRIMARY KEY, text TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, created_by INTEGER, created TEXT NOT NULL);
 `;
 
-async function connect() {
+async function connect(): Promise<Conn> {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is not set. Start the app with "npm run dev" (starts the free local Postgres for you) or point DATABASE_URL at any Postgres, e.g. a free Neon or Supabase database.');
   const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, max: process.env.DATABASE_URL.includes('127.0.0.1') ? 1 : 5 });
   pool.on('error', e => console.error('postgres connection error:', e.message)); // a dropped idle connection must not crash the app
@@ -77,11 +82,11 @@ async function init() {
 const conn = () => (globalThis.__attConn ??= init().catch(e => { globalThis.__attConn = undefined; throw e; }));
 
 // '?' placeholders -> $1,$2 so queries stay readable.
-const text = sql => { let i = 0; return sql.replace(/\?/g, () => '$' + ++i); };
-export const all = async (sql, ...p) => (await (await conn()).query(text(sql), p)).rows;
-export const one = async (sql, ...p) => (await all(sql, ...p))[0];
+const text = (sql: string) => { let i = 0; return sql.replace(/\?/g, () => '$' + ++i); };
+export const all: Query = async (sql, ...p) => (await (await conn()).query(text(sql), p)).rows;
+export const one = async <T = any>(sql: string, ...p: unknown[]): Promise<T | undefined> => (await all<T>(sql, ...p))[0];
 // Run several statements as one unit: all of them happen, or none (used by delete / undo / redo).
-export async function tx(fn) {
+export async function tx<T>(fn: (q: Query) => Promise<T>): Promise<T> {
   const c = await (await conn()).pool.connect();
   try {
     await c.query('BEGIN');
@@ -90,11 +95,11 @@ export async function tx(fn) {
     return out;
   } catch (e) { await c.query('ROLLBACK').catch(() => {}); throw e; } finally { c.release(); }
 }
-export const run = async (sql, ...p) => { await all(sql, ...p); };
+export const run = async (sql: string, ...p: unknown[]) => { await all(sql, ...p); };
 // Settings are read many times per request: keep them in memory for a few seconds (cleared whenever they are saved).
-let cache = null, cachedAt = 0;
-export const setting = async k => {
+let cache: Record<string, string> | null = null, cachedAt = 0;
+export const setting = async (k: string): Promise<string> => {
   if (!cache || Date.now() - cachedAt > 3000) { cache = Object.fromEntries((await all('SELECT key,value FROM settings')).map(r => [r.key, r.value])); cachedAt = Date.now(); }
-  return cache[k];
+  return cache![k];
 };
 export const clearSettingsCache = () => { cache = null; };
