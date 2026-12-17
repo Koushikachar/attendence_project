@@ -60,7 +60,7 @@ export function Companies({ctx,compact=false}:{ctx:Context;compact?:boolean}){
     <p>{b.fields.notes}</p>
     <div className="focusLine"><span>Suggested focus</span><progress max={100} value={Number(b.fields.focus)||0}/><b>{b.fields.focus||0}%</b></div>
     {compact?<><div className="workChips">{units.map(v=><button key={v.id} onClick={()=>select(id,String(v.id))}>{v.title}</button>)}</div>
-     {portfolio.map(p=><div className="deskRow" key={p.id}><button className="deskLink grow" style={{textAlign:'left'}} onClick={()=>open({...blank('Project',p.due,p.details),fields:{...p.details,dept_id:String(p.dept_id)},id:p.id,members:p.members,title:p.title,status:p.finished?'Completed':p.details?.status||'Active'})}>{p.title}</button>
+     {portfolio.map(p=><div className="deskRow" key={p.id}><button className="deskLink grow" style={{textAlign:'left'}} onClick={()=>open({...blank('Project',p.due,p.details),fields:{...p.details,dept_id:String(p.dept_id)},id:p.id,departments:p.departments,members:p.members,title:p.title,status:p.finished?'Completed':p.details?.status||'Active'})}>{p.title}</button>
        <small>{p.finished?'Completed':p.details?.status||'Active'}</small></div>)}</>:<>
      <div className="deskActions companyActions">
        <button className="b sm" onClick={()=>start('Vertical')}>+ Work area</button>

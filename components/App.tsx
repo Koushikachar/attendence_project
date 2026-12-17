@@ -475,7 +475,7 @@ function Work({ me, meta, dname }: ViewProps) {
       <button className="b ghost" onClick={()=>assign({mode:'goal'})}>+ Goal</button>
       <button className="b" onClick={()=>assign({})}>+ Task</button></div>
       <GoalList goals={goalOpts} canDelete assign={g=>assign({project:String(g.project_id),goal:String(g.id)})}/></div>
-    {assignment&&plans&&<Assignment initial={assignment} records={[]} meta={team} projects={plans.filter(p=>me.role==='admin'||p.dept_id===me.dept_id)} goals={goalOpts} close={()=>assign(null)} saved={()=>{assign(null);setFilter('open');reload()}}/>}
+    {assignment&&plans&&<Assignment initial={assignment} records={[]} meta={team} projects={plans.filter(p=>me.role==='admin'||p.departments.includes(me.dept_id??-1))} goals={goalOpts} close={()=>assign(null)} saved={()=>{assign(null);setFilter('open');reload()}}/>}
     <div className="card"><h2>Repeating task</h2><div className="row">
       <select aria-label="Repeating task goal" value={rf.goal_id} onChange={e=>setRf({...rf,goal_id:e.target.value})}><option value="">Choose a goal</option>{activeGoals.map(g=><option value={g.id} key={g.id}>{g.project} / {g.title}</option>)}</select>
       <input aria-label="Repeating task title" placeholder="e.g. Daily sales report" style={{ flex: 1, minWidth: 200 }} value={rf.title} onChange={e => setRf({ ...rf, title: e.target.value })} />
@@ -726,7 +726,7 @@ function Payslip({ me, meta }: ViewProps) {
   </>;
 }
 
-type Plan = { members:number[]; company?:string;area?:string;stage?:string;names:string[]; id:number; dept_id:number; kind:'project'|'post'; title:string; due:string; channel:string; finished:boolean };
+type Plan = { departments:number[];instructions:string|null;task_done:number;task_total:number; members:number[]; company?:string;area?:string;stage?:string;names:string[]; id:number; dept_id:number; kind:'project'|'post'; title:string; due:string; channel:string; finished:boolean };
 
 function Employees({me,meta,dname,refreshMeta}:ViewProps) {
   const del=useContext(Del);
@@ -818,11 +818,14 @@ function Planner({kind,me,meta,dname}:ViewProps & {kind:Plan['kind']}) {
       {items.filter(p=>!posts||!dayOnly||p.due===date).map(p=>{
         const linked=goals?.filter(g=>g.project_id===p.id)||[];
         return <article className="plan" key={p.id}>
-          <div><strong>{p.title}</strong><div>{[p.company,p.area,p.names.join(', ')].filter(Boolean).join(' · ')}</div><div className="mute">{p.due||'No deadline'} · {dname(p.dept_id)} {p.channel} · {p.finished?(posts?'Published':'Completed'):(posts?'Scheduled':p.stage==='Completed'?'Active':p.stage||'Active')}</div>
+          <div><strong>{p.title}</strong><div>{[p.company,p.area,p.names.join(', ')].filter(Boolean).join(' · ')}</div><div className="mute">{p.due||'No deadline'} · {p.departments.map(id=>dname(id)).join(', ')} {p.channel} · {p.finished?(posts?'Published':'Completed'):(posts?'Scheduled':p.stage==='Completed'?'Active':p.stage||'Active')}</div>
+          {!posts&&<>{p.instructions&&<div className="assignmentNote">{p.instructions}</div>}
+            <div className="projectCompletion"><progress aria-label="Project progress" value={p.task_done} max={p.task_total||1}/>{p.task_total?Math.round(100*p.task_done/p.task_total)+'% · '+p.task_done+'/'+p.task_total+' tasks':'No tasks yet'}</div>
+            {edit&&!p.finished&&p.departments.includes(me.dept_id??-1)&&<button className="b sm" onClick={()=>assign({mode:"goal",project:String(p.id)})}>+ Goal</button>}</>}
           {!posts&&(!linked.length?'No goals linked':linked.map(g=><div className="goalBranch" key={g.id}><b>{g.title}</b> · {g.done}/{g.total} tasks complete
             {g.instructions&&<div className="assignmentNote">{g.instructions}</div>}
-            {edit&&!p.finished&&p.dept_id===me.dept_id&&<button className="b ghost sm" onClick={()=>assign({project:String(p.id),goal:String(g.id)})}>+ Task</button>}</div>))}</div>
-          {edit&&(me.role==='admin'||p.dept_id===me.dept_id)&&<div className="row">{!posts&&!p.finished&&<button className="b sm" onClick={()=>assign({mode:"goal",project:String(p.id)})}>+ Goal</button>}<Remove kind="plan" id={p.id} name={p.title}/><button className="b ghost sm" onClick={()=>save('plans/status',{id:p.id,finished:!p.finished})}>{p.finished?'Reopen':posts?'Mark published':'Complete'}</button></div>}
+            {edit&&!p.finished&&g.dept_id===me.dept_id&&<button className="b ghost sm" onClick={()=>assign({project:String(p.id),goal:String(g.id)})}>+ Task</button>}</div>))}</div>
+          {edit&&(me.role==='admin'||p.dept_id===me.dept_id)&&<div className="row"><Remove kind="plan" id={p.id} name={p.title}/><button className="b ghost sm" onClick={()=>save('plans/status',{id:p.id,finished:!p.finished})}>{p.finished?'Reopen':posts?'Mark published':'Complete'}</button></div>}
         </article>
       })}
     </div>

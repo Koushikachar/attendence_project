@@ -163,7 +163,7 @@ const KINDS: Record<ItemKind, Kind> = {
   shift: { t: 'shifts', label: r => `shift "${r.name}"`, can: u => u.role === 'admin', deps: [['users', 'shift_id', 'unlink']] },
   adjustment: { t: 'adjustments', label: r => `${r.kind} of ${r.amount}`, can: u => u.role === 'admin' },
   department: { t: 'departments', label: r => `department "${r.name}"`, can: u => u.role === 'admin',
-    block: (q, r) => q('SELECT 1 AS x FROM users WHERE dept_id=? UNION SELECT 1 FROM plans WHERE dept_id=?', r.id,r.id).then(x => x.length > 0 && 'This department still has people or plans.'),
+    block: (q, r) => q(`SELECT 1 AS x FROM users WHERE dept_id=? UNION SELECT 1 FROM plans WHERE dept_id=? OR details->>'departments' IS NOT NULL AND (details->'departments') @> jsonb_build_array(?::int)`, r.id,r.id,r.id).then(x => x.length > 0 && 'This department still has people or plans.'),
     deps: [['recurring', 'dept_id'], ['tasks', 'dept_id'], ['goals', 'dept_id']] },
   user: { t: 'users', label: r => `${r.name} (${r.username}) and all their records`, can: (u, r) => u.role === 'admin' && r.id !== u.id,
     deps: [['notifications', 'user_id'], ['sessions', 'user_id', 'drop'], ['attendance', 'user_id'], ['leaves', 'user_id'], ['adjustments', 'user_id'], ['recurring', 'assignee_id'], ['tasks', 'assignee_id']] },
@@ -216,7 +216,7 @@ async function taskParent(q:Query,u:SessionUser,b:Body){
   need(!b.project_id||+b.project_id===projectId,'Choose a goal in this project');
   const [plan]=await q("SELECT * FROM plans WHERE kind='project' AND id=? AND NOT finished FOR SHARE",projectId);
   need(plan,'Choose an active project');
-  allow(sameDept(u,plan));
+  allow(sameDept(u,plan)||(u.role==='manager'&&plan.details.departments?.includes(u.dept_id)));
   return {goal,projectId};
 }
 function assignmentNotes(b:Body) {
@@ -726,31 +726,49 @@ const routes: Record<string, Handler> = {
     allow(u.role==='admin');
     const {details,due}=b;
     need(String(b.title||'').trim()&&(due===''||DATE.test(due))&&details&&(!details.start||!due||details.start<=due),'Enter a title and valid project dates');
-    need(+details.progress>=0&&+details.progress<=100,'Progress must be between 0 and 100');
-    need(await one('SELECT id FROM departments WHERE id=?',+b.dept_id),'Select a department');
+    const selected=b.departments??[+b.dept_id];
+    need(Array.isArray(selected)&&selected.length&&selected.every(Number.isSafeInteger),'Select at least one department');
+    const departments=[...new Set<number>(selected)];
+    const instructions=assignmentNotes(b);
+    delete details.progress;
+    details.departments=departments;
+    details.instructions=instructions;
     if(String(details.owner).startsWith('profile-'))need(await one("SELECT id FROM workspace WHERE kind='Team profile' AND id=?",+details.owner.slice(8)),'Select a valid profile');
     if(details.business)need(await one("SELECT id FROM workspace WHERE kind='Business' AND id=?",+details.business),'Choose a business');
     if(details.vertical)need(await one("SELECT id FROM workspace WHERE kind='Vertical' AND id=? AND fields->>'business'=?",+details.vertical,String(details.business)),'Choose a matching vertical');
     await tx(async q=>{
       const people=await recipients(q,u,b);
       const members=people.map(p=>p.id);
-      const args=[b.title.trim(),due,details.status==='Completed',members,JSON.stringify(details),+b.dept_id];
+      const valid=await q('SELECT id FROM departments WHERE id=ANY(?::int[]) FOR SHARE',departments);
+      need(valid.length===departments.length,'Select valid departments');
+      need(!instructions||members.length,'Select an employee or a linked owner to receive the note');
+      let changed=false;
+      let primary=departments[0];
       let previous:number[]=[];
       if(b.id){
         const [old]=await q("SELECT * FROM plans WHERE id=? AND kind='project' FOR UPDATE",+b.id);
         need(old,'Project not found');
-        if(old.dept_id!==+b.dept_id)need(!(await q('SELECT id FROM goals WHERE project_id=?',old.id)).length,'Reassign linked goals before changing departments');
+        if(departments.includes(old.dept_id))primary=old.dept_id;
+        need(!(await q('SELECT id FROM goals WHERE project_id=? AND NOT (dept_id=ANY(?::int[]))',old.id,departments)).length,'Keep departments that have linked goals');
+        changed=old.details.instructions!==instructions;
         previous=old.members;
-        await q('UPDATE plans SET title=?,due=?,finished=?,members=?,details=?::jsonb,dept_id=? WHERE id=?',...args,old.id);
-      }else await q("INSERT INTO plans(title,due,finished,members,details,dept_id,kind,channel) VALUES(?,?,?,?,?::jsonb,?,'project','')",...args);
-      for(const id of members)if(!previous.includes(id))await alertMember(q,id,'New project from '+u.name+' · '+b.title);
+        await q('UPDATE plans SET title=?,due=?,finished=?,members=?,details=?::jsonb,dept_id=? WHERE id=?',b.title.trim(),due,details.status==='Completed',members,JSON.stringify(details),primary,old.id);
+      }else await q("INSERT INTO plans(title,due,finished,members,details,dept_id,kind,channel) VALUES(?,?,?,?,?::jsonb,?,'project','')",b.title.trim(),due,details.status==='Completed',members,JSON.stringify(details),primary);
+      for(const id of members){
+        const added=!previous.includes(id);
+        if(added||(changed&&instructions))await alertMember(q,id,(added?'New project from ':'Project note from ')+u.name+' · '+b.title+(instructions?' — '+instructions:''));
+      }
     });
     return {ok:true};
   },
   'GET /api/plans': (req,res,u) => {
-    const base='SELECT p.id,p.dept_id,p.kind,p.title,p.due,p.channel,p.finished,p.members,(SELECT title FROM workspace WHERE id::text=p.details->>\'business\') AS company,(SELECT title FROM workspace WHERE id::text=p.details->>\'vertical\') AS area,p.details->>\'status\' AS stage,'+(u.role==='admin'?'p.details,':'')+'ARRAY(SELECT name FROM users WHERE id=ANY(p.members) ORDER BY name) names FROM plans p';
-    if(u.role==='admin') return all(base+' ORDER BY due,id');
-    return all(base+" WHERE (kind='project' AND (dept_id=? OR ?=ANY(members))) OR (kind='post' AND ? AND dept_id=?) ORDER BY due,id",u.dept_id,u.id,marketing(u),u.dept_id);
+    const base=`SELECT coalesce(p.details->'departments',jsonb_build_array(p.dept_id)) AS departments,
+      CASE WHEN ? OR ?=ANY(p.members) THEN p.details->>'instructions' END AS instructions,
+      (SELECT count(*)::int FROM tasks t WHERE t.project_id=p.id) AS task_total,
+      (SELECT count(*)::int FROM tasks t WHERE t.project_id=p.id AND t.status='done') AS task_done,
+      p.id,p.dept_id,p.kind,p.title,p.due,p.channel,p.finished,p.members,(SELECT title FROM workspace WHERE id::text=p.details->>\'business\') AS company,(SELECT title FROM workspace WHERE id::text=p.details->>\'vertical\') AS area,p.details->>\'status\' AS stage,`+(u.role==='admin'?'p.details,':'')+'ARRAY(SELECT name FROM users WHERE id=ANY(p.members) ORDER BY name) names FROM plans p';
+    if(u.role==='admin') return all(base+' ORDER BY due,id',true,u.id);
+    return all(base+" WHERE (kind='project' AND (dept_id=? OR (p.details->'departments') @> jsonb_build_array(?::int) OR ?=ANY(members))) OR (kind='post' AND ? AND dept_id=?) ORDER BY due,id",false,u.id,u.dept_id,u.dept_id,u.id,marketing(u),u.dept_id);
   },
   'POST /api/plans': async (req,res,u,b) => {
     const post=b.kind==='post';
@@ -797,7 +815,7 @@ const routes: Record<string, Handler> = {
       (SELECT COUNT(*)::int FROM tasks WHERE goal_id=g.id AND status='not_done') AS not_done
       FROM goals g JOIN departments d ON d.id=g.dept_id`;
     if (u.role === 'admin') return all(base + ' ORDER BY g.end_date');
-    return all(base + ' WHERE g.dept_id=? OR ?=ANY(g.members) ORDER BY g.end_date', u.dept_id,u.id);
+    return all(base + " WHERE g.dept_id=? OR ?=ANY(g.members) OR EXISTS(SELECT 1 FROM plans p WHERE p.id=g.project_id AND (p.details->'departments') @> jsonb_build_array(?::int)) ORDER BY g.end_date", u.dept_id,u.id,u.dept_id);
   },
   'POST /api/goals': async (req, res, u, b) => {
     allow(u.role !== 'worker');
@@ -808,8 +826,8 @@ const routes: Record<string, Handler> = {
     await tx(async q=>{
       const [project]=await q("SELECT * FROM plans WHERE id=? AND kind='project' AND NOT finished FOR SHARE",+b.project_id);
       need(project,'Choose an active project');
-      allow(sameDept(u,project));
-      const dept=project.dept_id;
+      allow(sameDept(u,project)||(u.role==='manager'&&project.details.departments?.includes(u.dept_id)));
+      const dept=u.role==='admin'?project.dept_id:u.dept_id;
       const people=await recipients(q,u,b);
       await q('INSERT INTO goals(dept_id,title,start_date,end_date,created_by,project_id,members,instructions) VALUES(?,?,?,?,?,?,?,?)',dept,b.title.trim(),b.start_date,b.end_date,u.id,project.id,people.map(p=>p.id),assignmentNotes(b));
       for(const p of people) await alertMember(q,p.id,'New goal from '+u.name+' · '+b.title);

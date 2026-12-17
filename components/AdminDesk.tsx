@@ -34,7 +34,7 @@ type Props={me:Me;meta:Meta;page:string;go:(p:string)=>void;children:ReactNode;t
 const privateActions=['Personal task','Schedule','Priority'];
 const percent=(n:number,d:number)=>d?Math.round(n/d*100):0;
 const complete=(e:Entry)=>e.status==='Completed';
-const toProject=(p:Project):Entry=>({kind:'Project',id:p.id,title:p.title,day:p.due,status:p.finished?'Completed':p.details?.status==='Completed'?'Active':p.details?.status||'Active',fields:{...p.details,dept_id:String(p.dept_id)},members:p.members});
+const toProject=(p:Project):Entry=>({kind:'Project',id:p.id,title:p.title,day:p.due,status:p.finished?'Completed':p.details?.status==='Completed'?'Active':p.details?.status||'Active',fields:{...p.details,dept_id:String(p.dept_id)},departments:p.departments,members:p.members});
 function NavigationDate(){
  const [clock,setClock]=useState(new Date());
  useEffect(()=>{const id=setInterval(()=>setClock(new Date()),30000);return()=>clearInterval(id)},[]);
@@ -44,7 +44,8 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
  const [records,refresh,error]=useData<Entry[]>('workspace');
  const [tasks,reloadTasks,taskError]=useData<Task[]>('tasks');
  const [plans,reloadPlans,projectError]=useData<Project[]>('plans');
- const [goals]=useData<Goal[]>('goals');
+ const [goals,reloadGoals]=useData<Goal[]>('goals');
+ const refreshProgress=async()=>{await Promise.all([reloadTasks(),reloadGoals(),reloadPlans()])};
  const [attendance]=useData<TodayRow[]>('today');
  const [leave]=useData<Leaves>('leaves');
  const [ledger]=useData<Invoice[]>('ledger');
@@ -64,7 +65,7 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
   window.addEventListener('keydown',key);
   return()=>window.removeEventListener('keydown',key)
  },[night]);
- useEffect(()=>{who('');department('');filter('');pick('');warn('');view('List')},[page]);
+ useEffect(()=>{if(page==='Projects & roadmap')setVertical('');who('');department('');filter('');pick('');warn('');view('List')},[page]);
  const list=records||[],businesses=list.filter(r=>r.kind==='Business'),verticals=list.filter(r=>r.kind==='Vertical'&&(!business||r.fields.business===business));
  function inScope(f?:Entry['fields']){return (!business||f?.business===business)&&(!vertical||f?.vertical===vertical)}
  const entries=list.filter(e=>inScope(e.fields)||['Review','Focus','Schedule','Priority','Daily report'].includes(e.kind));
@@ -185,23 +186,23 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
    </div>
  }
  function projectRow(p:Project){
-  const linked=work.filter(t=>t.project_id===p.id);
-  const total=linked.length,done=linked.filter(t=>t.status==='done').length;
+  const total=p.task_total,done=p.task_done;
   const owner=p.details?.owner;
   const lead=list.find(e=>'profile-'+e.id===owner)?.title||meta.users.find(u=>String(u.id)===owner)?.name||(owner==='0'?me.name:'');
-  const pct=p.finished?100:total?percent(done,total):Number(p.details?.progress||0);
+  const pct=total?percent(done,total):0;
   const item=toProject(p);
   return <article className="projectTree" key={p.id}><div className="deskRow"><div className="grow"><strong>{p.title}</strong>
-    <small>{[businesses.find(b=>String(b.id)===p.details?.business)?.title,verticals.find(v=>String(v.id)===p.details?.vertical)?.title,lead&&'Owner · '+lead,p.names.filter(n=>n!==lead).join(', '),p.due?dateLabel(p.due):'No deadline'].filter(Boolean).join(' · ')}</small>
+    <small>{[businesses.find(b=>String(b.id)===p.details?.business)?.title,meta.departments.filter(d=>p.departments.includes(d.id)).map(d=>d.name).join(', '),lead&&'Owner · '+lead,p.names.filter(n=>n!==lead).join(', '),p.due?dateLabel(p.due):'No deadline'].filter(Boolean).join(' · ')}</small>
     {p.details?.notes&&<p>{p.details.notes}</p>}
-    <progress max="100" value={pct}/><small>{pct}% · {item.status}{total?' · '+done+'/'+total+' tasks':''}</small></div>
+    {p.details?.instructions&&<div className="assignmentNote">{p.details.instructions}</div>}
+    <progress aria-label="Approved tasks" max="100" value={pct}/><small>{pct}% · {item.status}{total?' · '+done+'/'+total+' tasks':' · No tasks yet'}</small></div>
     {!p.finished&&<button className="b ghost sm" onClick={()=>setAssign({project:String(p.id),mode:"goal"})}>+ Goal</button>}
     <button className="deskLink" onClick={()=>open(item)}>Edit</button><button className="deskLink delete" aria-label={'Delete '+p.title} onClick={()=>remove(p.id)}>×</button>
   </div>{goals?.filter(g=>g.project_id===p.id).map(g=>goalRow(g,true))}</article>
  }
  function management(roadmap:boolean){
   const rows=work.filter(t=>(!person||t.assignee_id===+person)&&(!dept||+dept===t.dept_id)&&(!status||t.status===status)&&(!project||t.project_id===+project));
-  const current=projects.filter(p=>(!person||p.members.includes(+person))&&(!dept||p.dept_id===+dept)&&(!status||status===toProject(p).status));
+  const current=projects.filter(p=>(!person||p.members.includes(+person))&&(!dept||p.departments.includes(+dept))&&(!status||status===toProject(p).status));
   const options=roadmap?['Active','Unconfirmed','On hold','Completed']:['open','submitted','not_done','done'];
   const controls=<div className="deskActions">
     {!roadmap&&quick('Goals & tasks','Goals & recurring tasks')}
@@ -215,7 +216,7 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
   const compare=(a:{title:string;due:string|null},b:{title:string;due:string|null})=>sort==='Title'?a.title.localeCompare(b.title):(a.due||'9999').localeCompare(b.due||'9999');
   return <section className="panel"><div className="deskHeading"><h2>{roadmap?'Projects · '+current.length:'Tasks · '+rows.length}</h2>
    <button className="b" onClick={()=>roadmap?add('Project'):setAssign({business,vertical,project})}>{roadmap?'+ Project':'+ Task'}</button></div>{controls}
-   {layout==='List'?roadmap?current.length?current.sort(compare).map(projectRow):<p>No matching projects.</p>:table(rows.sort(compare),reloadTasks):
+   {layout==='List'?roadmap?current.length?current.sort(compare).map(projectRow):<p>No matching projects.</p>:table(rows.sort(compare),refreshProgress):
     <div className="board">{options.filter(s=>!status||status===s).map(s=><section key={s}><h3>{s==='not_done'?'Changes requested':s}</h3>{roadmap?current.filter(p=>toProject(p).status===s).sort(compare).map(projectRow):rows.filter(t=>t.status===s).sort(compare).map(t=><article key={t.id}><strong>{t.title}</strong>{t.instructions&&<div className="assignmentNote">{t.instructions}</div>}<small>{t.assignee} · {t.due||'No deadline'}</small>{t.status==='submitted'&&quick('Approvals','Review')}</article>)}</section>)}</div>}
   </section>
  }
@@ -253,7 +254,7 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
    case 'Daily reports':return <Reports me={me} meta={meta}/>;
    case 'Meetings':return <>{dateTools}{panel('Meeting schedule',['Meeting'],true)}{panel('All meetings',['Meeting'])}</>;
    case 'SOP library':return panel('Standard operating procedures',['Procedure']);
-   case 'Approvals':return <>{panel('Approval requests',['Approval'])}<section className="panel"><div className="deskHeading"><h2>Leave requests · {absences.length}</h2>{quick('Leave','Manage leave')}</div>{absences.map(l=><p key={l.id}>{l.person} · {l.from_date} – {l.to_date}</p>)}</section><section className="panel"><h2>Task reviews · {pending.length}</h2>{table(pending,reloadTasks)}</section></>;
+   case 'Approvals':return <>{panel('Approval requests',['Approval'])}<section className="panel"><div className="deskHeading"><h2>Leave requests · {absences.length}</h2>{quick('Leave','Manage leave')}</div>{absences.map(l=><p key={l.id}>{l.person} · {l.from_date} – {l.to_date}</p>)}</section><section className="panel"><h2>Task reviews · {pending.length}</h2>{table(pending,refreshProgress)}</section></>;
    case 'Task management':return management(false);
    case 'Projects & roadmap':return management(true);
    case 'Goals & OKRs':return <><section className="panel"><div className="deskHeading"><h2>Project goals</h2>{quick('Goals & tasks','Manage goals')}<button className="b" onClick={()=>setAssign({business,vertical,mode:'goal'})}>+ Goal</button></div>{goals?.filter(g=>!business||matchProject(g.project_id)).map(g=>goalRow(g))}</section>{panel('Objectives & key results',['Objective'])}</>;
@@ -266,7 +267,7 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
  return <div className="desk">
   <div className="deskBar">
     {showScope&&<><select aria-label="Business filter" value={business} onChange={e=>{pick('');setBusiness(e.target.value);setVertical('')}}><option value="">All companies</option>{businesses.map(e=><option key={e.id} value={e.id}>{e.title}</option>)}</select>
-    <select aria-label="Vertical filter" value={vertical} onChange={e=>{pick('');setVertical(e.target.value);if(e.target.value)setBusiness(verticals.find(v=>String(v.id)===e.target.value)!.fields.business)}}><option value="">All work areas</option>{verticals.map(e=><option key={e.id} value={e.id}>{e.title}</option>)}</select></>}
+    {page!=="Projects & roadmap"&&<select aria-label="Vertical filter" value={vertical} onChange={e=>{pick('');setVertical(e.target.value);if(e.target.value)setBusiness(verticals.find(v=>String(v.id)===e.target.value)!.fields.business)}}><option value="">All work areas</option>{verticals.map(e=><option key={e.id} value={e.id}>{e.title}</option>)}</select>}</>}
     <button aria-label="Search workspace" className="deskSearch" onClick={()=>{find('');showSearch(true)}}><svg className="ico" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></svg>Search workspace <kbd>Ctrl K</kbd></button>
     <button className="deskLink mode" aria-label="Toggle theme" onClick={()=>{localStorage.setItem('admin-skin',night?'light':'night');toggle(!night)}}>{night?'☀':'◐'}</button>
     <button className="b capture" onClick={()=>add('Capture',today())}>＋ Capture</button>{tools}
