@@ -4,7 +4,7 @@ import type { DayStatus, Shift, Times } from './types.ts';
 /** Minutes from midnight of the day the shift starts, so after midnight is 1440+. */
 export interface Windows { inFrom: number; inTo: number; outFrom: number; outTo: number }
 /** The parts of an attendance row the rules look at. */
-export interface AttendanceTimes { check_in: string | null; check_out: string | null; leave?: string | null; early_status?: string | null }
+export interface AttendanceTimes { manual?: DayStatus | null; check_in: string | null; check_out: string | null; leave?: string | null; early_status?: string | null }
 
 export const pad = (n: number) => String(n).padStart(2, '0');
 export const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -31,6 +31,7 @@ export const outAbs = (checkIn: string, checkOut: string, w: Windows) => { const
 
 // Absent is derived, never stored.
 export function dayStatus(rec: AttendanceTimes | null | undefined, date: string, now: Date, w: Windows): DayStatus {
+  if (rec?.manual && !rec.leave) return rec.manual;
   if (rec?.leave) return rec.leave === 'paid' ? 'leave' : 'absent';
   const today = workDate(now, w);
   if (rec?.check_in) {

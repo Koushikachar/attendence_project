@@ -7,7 +7,7 @@ import { ymd } from './rules';
 /** Runs SQL with ? placeholders and returns the rows. */
 export type Query = <T = any>(sql: string, ...p: unknown[]) => Promise<T[]>;
 interface Conn { pool: pg.Pool; query: (t: string, p?: unknown[]) => Promise<pg.QueryResult>; exec: (t: string) => Promise<unknown> }
-declare global { var __attConn: Promise<Conn> | undefined } // one pool per server, also across dev reloads
+declare global { var __portfolioConn: Promise<Conn> | undefined } // one pool per server, also across dev reloads
 
 // Dates/times are company-local even on a UTC cloud server (Vercel).
 process.env.TZ = process.env.APP_TZ || 'Asia/Kolkata';
@@ -49,7 +49,35 @@ CREATE TABLE IF NOT EXISTS recurring(id SERIAL PRIMARY KEY, dept_id INTEGER NOT 
   dow INTEGER, dom INTEGER, last_run TEXT, created_by INTEGER);
 CREATE TABLE IF NOT EXISTS notifications(id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), text TEXT NOT NULL, created TIMESTAMPTZ NOT NULL DEFAULT now(), is_read BOOLEAN NOT NULL DEFAULT false);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS shift_id INTEGER REFERENCES shifts(id) ON DELETE SET NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS hr BOOLEAN NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS remote BOOLEAN NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS plans(id SERIAL PRIMARY KEY, dept_id INTEGER NOT NULL REFERENCES departments(id),
+  kind TEXT NOT NULL, title TEXT NOT NULL, due TEXT NOT NULL, channel TEXT NOT NULL, finished BOOLEAN NOT NULL DEFAULT false);
+ALTER TABLE goals ADD COLUMN IF NOT EXISTS project_id INTEGER REFERENCES plans(id);
+CREATE TABLE IF NOT EXISTS ledger(id SERIAL PRIMARY KEY, day TEXT NOT NULL, reference TEXT NOT NULL UNIQUE,
+  direction TEXT NOT NULL, amount INTEGER NOT NULL, rate INTEGER NOT NULL, tax INTEGER NOT NULL);
 ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT;
+CREATE TABLE IF NOT EXISTS workspace(
+  id SERIAL PRIMARY KEY,owner INTEGER NOT NULL,kind TEXT NOT NULL,day TEXT NOT NULL,
+  title TEXT NOT NULL,status TEXT NOT NULL,fields JSONB NOT NULL DEFAULT '{}');
+CREATE UNIQUE INDEX IF NOT EXISTS one_daily_report ON workspace(owner,day) WHERE kind='Daily report';
+CREATE UNIQUE INDEX IF NOT EXISTS one_snapshot ON workspace(kind,left(day,7),coalesce(fields->>'business',''),coalesce(fields->>'vertical','')) WHERE kind IN ('Forecast','Actual');
+ALTER TABLE plans ADD COLUMN IF NOT EXISTS details JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE plans ADD COLUMN IF NOT EXISTS members INTEGER[] NOT NULL DEFAULT '{}';
+ALTER TABLE goals ADD COLUMN IF NOT EXISTS members INTEGER[] NOT NULL DEFAULT '{}';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS project_id INTEGER REFERENCES plans(id) ON DELETE SET NULL,
+ ADD COLUMN IF NOT EXISTS business_id INTEGER REFERENCES workspace(id),
+ ADD COLUMN IF NOT EXISTS vertical_id INTEGER REFERENCES workspace(id);
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS batch TEXT;
+CREATE INDEX IF NOT EXISTS tasks_batch_idx ON tasks(batch);
+ALTER TABLE attendance ADD COLUMN IF NOT EXISTS manual TEXT;
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='ledger' AND column_name='rate' AND data_type='integer') THEN
+    ALTER TABLE ledger ALTER COLUMN rate TYPE NUMERIC(6,2);
+  END IF;
+END $$;
+ALTER TABLE ledger ADD COLUMN IF NOT EXISTS party TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS interstate BOOLEAN;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS proof BYTEA;
 ALTER TABLE attendance ADD COLUMN IF NOT EXISTS in_lat DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS in_lng DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS in_acc DOUBLE PRECISION,
   ADD COLUMN IF NOT EXISTS out_lat DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS out_lng DOUBLE PRECISION, ADD COLUMN IF NOT EXISTS out_acc DOUBLE PRECISION,
@@ -79,7 +107,7 @@ async function init() {
   return c;
 }
 // Connect on first use (so `next build` needs no database); after a failed start, the next request tries again.
-const conn = () => (globalThis.__attConn ??= init().catch(e => { globalThis.__attConn = undefined; throw e; }));
+const conn = () => (globalThis.__portfolioConn ??= init().catch(e => { globalThis.__portfolioConn = undefined; throw e; }));
 
 // '?' placeholders -> $1,$2 so queries stay readable.
 const text = (sql: string) => { let i = 0; return sql.replace(/\?/g, () => '$' + ++i); };
