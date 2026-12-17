@@ -1,6 +1,6 @@
 'use client';
 import {AdminDesk,groups,names,paths} from './AdminDesk';
-import {Reports} from './DeskForms';
+import {Assignment,Reports,type Fields} from './DeskForms';
 import { useState, useEffect, useCallback, createContext, useContext, useRef } from 'react';
 import type { ChangeEvent, ComponentType, CSSProperties, FormEvent, ReactNode } from 'react';
 import type { Adjustment, DayRow, DbInfo, Goal, ItemKind, Leaves, Me, Meta, Notice, Notifications, Overview as OverviewData, Payslip as PayslipData, Performance as PerformanceData, Period, Place, Recurring, Report as ReportData, Summary, Task, TaskStatus, TodayRow, Trashed, UserInfo } from '../lib/types';
@@ -409,16 +409,16 @@ function Overview({ goals }: { goals: Goal[] }) {
   </div>;
 }
 
-function GoalList({ goals, canDelete }: { goals: Goal[]; canDelete?: boolean }) {
+function GoalList({ goals, canDelete, assign }: { goals: Goal[]; canDelete?: boolean; assign?:(g:Goal)=>void }) {
   const del = useContext(Del);
   const today = todayStr();
   if (!goals.length) return <div className="empty">No goals yet</div>;
   return goals.map(g => {
     const pct = g.total ? Math.round(g.done / g.total * 100) : 0, late = g.end_date < today && pct < 100;
     return <div className="goal" key={g.id}>
-      <div className="gh"><span><b>{g.title}</b>{g.names.length>0&&<div className='mute'>{g.names.join(', ')}</div>} {late && <span className="pill absent">overdue</span>}<span className="mute"> · {g.dept} · {g.start_date} → {g.end_date}</span></span>
+      <div className="gh"><span>{g.project&&<div className="mute">{g.project}</div>}<b>{g.title}</b>{g.instructions&&<div className="assignmentNote">{g.instructions}</div>}{g.names.length>0&&<div className='mute'>{g.names.join(', ')}</div>} {late && <span className="pill absent">overdue</span>}<span className="mute"> · {g.dept} · {g.start_date} → {g.end_date}</span></span>
         <span className="row"><span className="mute mono">{g.done}/{g.total} done{g.submitted ? ` · ${g.submitted} to review` : ''}{g.not_done ? ` · ${g.not_done} require revision` : ''}</span>
-          {canDelete && <button className="icon-btn" aria-label={`Delete goal ${g.title}`} title="Delete goal" onClick={() => del('goal', g.id)}><Ico d={TRASH} /></button>}</span></div>
+          {assign&&g.project_id&&<button className="b ghost sm" onClick={()=>assign(g)}>+ Task</button>}{canDelete && <button className="icon-btn" aria-label={`Delete goal ${g.title}`} title="Delete goal" onClick={() => del('goal', g.id)}><Ico d={TRASH} /></button>}</span></div>
       <div className="bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label={`${g.title} progress`}><i style={{ width: pct + '%' }} /></div>
     </div>;
   });
@@ -433,7 +433,7 @@ function TaskTable({ list, review, mine, onChange }: { list: Task[]; review?: bo
   return <>
     <table><thead><tr><th>Task</th><th>Priority</th><th>Department / goal</th><th>Assignee</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>
       {list.map(t => <tr key={t.id}>
-        <td>{t.title}{t.note && <div className="mute">Note: {t.note}</div>}
+        <td>{t.title}{t.instructions&&<div className="assignmentNote">{t.instructions}</div>}{t.note && <div className="mute">Note: {t.note}</div>}
           {t.has_proof && <a href={`/api/proof?id=${t.id}`} target="_blank" rel="noreferrer"><img className="thumb" style={{ marginTop: 6 }} alt={`Proof for ${t.title}`} src={`/api/proof?id=${t.id}`} /></a>}</td>
         <td><Pill s={t.priority} /></td>
         <td>{t.dept}<div className='mute'>{[t.company,t.area,t.project].filter(Boolean).join(' · ')}</div>{t.goal && <div className="mute">{t.goal}</div>}</td><td><b>{t.assignee}</b>{t.team.length>1&&<div className='mute'>Team · {t.team.join(', ')}</div>}</td><td>{t.due || '—'}</td><td><Pill s={t.status} /></td>
@@ -455,10 +455,9 @@ function Work({ me, meta, dname }: ViewProps) {
   const [tasks, loadT] = useData<Task[]>('tasks'), [goals, loadG] = useData<Goal[]>('goals'), [rec, loadR] = useData<Recurring[]>(me.role === 'worker' ? null : 'recurring');
   const [filter, setFilter] = useState<TaskStatus>('open');
   const [plans]=useData<Plan[]>('plans');
-  const [gf, setGf] = useState({ members:[] as number[], project_id:'', title: '', dept_id: String(meta.departments[0]?.id ?? ''), start_date: todayStr(), end_date: '' });
-  const [tf, setTf] = useState({ title: '', members:[] as number[], priority: 'important', goal_id: '', due: '' });
-  const [rf, setRf] = useState({ title: '', members:[] as number[], priority: 'important', freq: 'daily', dow: 1, dom: 1 });
-  const [gErr, setGErr] = useState(''), [tErr, setTErr] = useState(''), [rErr, setRErr] = useState('');
+  const [assignment,assign]=useState<Fields|null>(null);
+  const [rf, setRf] = useState({ goal_id:'',instructions:'',title: '', members:[] as number[], priority: 'important', freq: 'daily', dow: 1, dom: 1 });
+  const [rErr, setRErr] = useState('');
   if (!tasks || !goals) return null;
   const reload = () => { loadT(); loadG(); loadR(); window.dispatchEvent(new Event('work-update')); };
   const worker = me.role === 'worker';
@@ -466,40 +465,30 @@ function Work({ me, meta, dname }: ViewProps) {
 
   const team=me.role==='admin'?meta:{...meta,users:meta.users.filter(u=>u.dept_id===me.dept_id)};
   const goalOpts = goals.filter(g=>me.role==='admin'||me.dept_id===g.dept_id);
+  const activeGoals=goalOpts.filter(g=>plans?.some(p=>p.id===g.project_id&&!p.finished));
   const filters: TaskStatus[] = ['submitted', 'not_done', 'open', 'done'];
   const add = (path: string, body: unknown, setErr: SetErr, after?: () => void) => async () => { try { await api(path, body); setErr(''); after?.(); reload(); } catch (e) { setErr(msgOf(e)); } };
   const DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   return <>
     {tasks.some(t=>t.assignee_id===me.id)&&<div className="card"><h2>Assigned to me</h2><TaskTable list={tasks.filter(t=>t.assignee_id===me.id)} mine onChange={reload}/></div>}
-    <div className="card"><h2>New goal</h2><div className="row">
-      <input aria-label="Goal title" placeholder="Goal" style={{ flex: 1, minWidth: 200 }} value={gf.title} onChange={e => setGf({ ...gf, title: e.target.value })} />
-      {me.role === 'admin' && <label className="f">Department<select value={gf.dept_id} onChange={e => setGf({ ...gf, project_id:'', dept_id: e.target.value })}>{!meta.departments.length && <option value="">None yet — add in Setup</option>}{meta.departments.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}</select></label>}
-      <MemberPicker meta={team} selected={gf.members} onChange={members=>setGf({...gf,members})}/>
-      <label className="f">Project<select value={gf.project_id} onChange={e=>setGf({...gf,project_id:e.target.value})}><option value="">No project</option>{plans?.filter(p=>p.kind==='project'&&!p.finished&&p.dept_id===(me.role==='admin'?+gf.dept_id:me.dept_id)).map(p=><option key={p.id} value={p.id}>{p.title}</option>)}</select></label>
-      <label className="f">Start<input type="date" value={gf.start_date} onChange={e => setGf({ ...gf, start_date: e.target.value })} /></label>
-      <label className="f">Finish by<input type="date" value={gf.end_date} onChange={e => setGf({ ...gf, end_date: e.target.value })} /></label>
-      <button className="b" onClick={add('goals', gf, setGErr, () => setGf({ ...gf, title: '', end_date: '' }))}>Add goal</button></div>
-      <div className="err" role="alert">{gErr}</div></div>
-    <div className="card"><h2>Goals</h2><GoalList goals={goals} canDelete /></div>
-    <div className="card"><h2>New task</h2><div className="row">
-      <input aria-label="Task title" placeholder="Task" style={{ flex: 1, minWidth: 200 }} value={tf.title} onChange={e => setTf({ ...tf, title: e.target.value })} />
-      <MemberPicker meta={team} selected={tf.members} onChange={members=>setTf({...tf,members})}/>
-      <select aria-label="Priority" value={tf.priority} onChange={e => setTf({ ...tf, priority: e.target.value })}>{Object.entries(PRIO).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
-      <select aria-label="Goal" value={tf.goal_id} onChange={e => setTf({ ...tf, goal_id: e.target.value })}><option value="">No goal</option>{goalOpts.map(g => <option key={g.id} value={g.id}>{g.title}</option>)}</select>
-      <input aria-label="Due date" type="date" value={tf.due} onChange={e => setTf({ ...tf, due: e.target.value })} />
-      <button className="b" onClick={add('tasks', tf, setTErr, () => (setFilter('open'),setTf({ ...tf, title: '',members:[] })))}>Add task</button></div>
-      <div className="err" role="alert">{tErr}</div></div>
+    <div className="card"><div className="head"><h2>Project goals</h2>
+      <button className="b ghost" onClick={()=>assign({mode:'goal'})}>+ Goal</button>
+      <button className="b" onClick={()=>assign({})}>+ Task</button></div>
+      <GoalList goals={goalOpts} canDelete assign={g=>assign({project:String(g.project_id),goal:String(g.id)})}/></div>
+    {assignment&&plans&&<Assignment initial={assignment} records={[]} meta={team} projects={plans.filter(p=>me.role==='admin'||p.dept_id===me.dept_id)} goals={goalOpts} close={()=>assign(null)} saved={()=>{assign(null);setFilter('open');reload()}}/>}
     <div className="card"><h2>Repeating task</h2><div className="row">
+      <select aria-label="Repeating task goal" value={rf.goal_id} onChange={e=>setRf({...rf,goal_id:e.target.value})}><option value="">Choose a goal</option>{activeGoals.map(g=><option value={g.id} key={g.id}>{g.project} / {g.title}</option>)}</select>
       <input aria-label="Repeating task title" placeholder="e.g. Daily sales report" style={{ flex: 1, minWidth: 200 }} value={rf.title} onChange={e => setRf({ ...rf, title: e.target.value })} />
       <MemberPicker meta={team} selected={rf.members} onChange={members=>setRf({...rf,members})}/>
       <select aria-label="Priority" value={rf.priority} onChange={e => setRf({ ...rf, priority: e.target.value })}>{Object.entries(PRIO).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
       <select aria-label="How often" value={rf.freq} onChange={e => setRf({ ...rf, freq: e.target.value })}><option value="daily">Every working day</option><option value="weekly">Every week</option><option value="monthly">Every month</option></select>
       {rf.freq === 'weekly' && <select aria-label="Day of week" value={rf.dow} onChange={e => setRf({ ...rf, dow: +e.target.value })}>{DAYS.slice(1, 7).map((d, i) => <option key={d} value={i + 1}>{d}</option>)}</select>}
       {rf.freq === 'monthly' && <input aria-label="Day of month" type="number" min="1" max="31" style={{ width: 90 }} value={rf.dom} onChange={e => setRf({ ...rf, dom: +e.target.value })} />}
-      <button className="b" onClick={add('recurring', rf, setRErr, () => setRf({ ...rf, title: '' }))}>Add</button></div>
+      <label className="f" style={{flexBasis:'100%'}}>Assignment notes (optional)<textarea className="repeatNotes" maxLength={3000} rows={2} value={rf.instructions} onChange={e=>setRf({...rf,instructions:e.target.value})}/></label>
+      <button className="b" onClick={add('recurring', rf, setRErr, () => setRf({ ...rf, title: '', instructions:'' }))}>Add</button></div>
       <div className="err" role="alert">{rErr}</div>
       {rec && rec.length > 0 && <table><thead><tr><th>Task</th><th>Assignee</th><th>Priority</th><th>Repeats</th><th></th></tr></thead><tbody>
-        {rec.map(r => <tr key={r.id}><td>{r.title}</td><td>{r.assignee}</td><td><Pill s={r.priority} /></td>
+        {rec.map(r => <tr key={r.id}><td>{r.title}<div className="mute">{goals.find(g=>g.id===r.goal_id)?.title}</div>{r.instructions&&<div className="assignmentNote">{r.instructions}</div>}</td><td>{r.assignee}</td><td><Pill s={r.priority} /></td>
           <td>{r.freq === 'daily' ? 'Every working day' : r.freq === 'weekly' ? `Every ${DAYS[r.dow ?? 0]}` : `Day ${r.dom} of each month`}</td>
           <td><button className="icon-btn" aria-label={`Delete repeating task ${r.title}`} title="Delete" onClick={() => del('recurring', r.id)}><Ico d={TRASH} /></button></td></tr>)}</tbody></table>}</div>
     <div className="tabs">{filters.map(x => <button key={x} className={`b ${x === filter ? '' : 'ghost'}`} onClick={() => setFilter(x)}>{label(x)} ({tasks.filter(t => t.status === x).length})</button>)}</div>
@@ -737,7 +726,7 @@ function Payslip({ me, meta }: ViewProps) {
   </>;
 }
 
-type Plan = { company?:string;area?:string;stage?:string;names:string[]; id:number; dept_id:number; kind:'project'|'post'; title:string; due:string; channel:string; finished:boolean };
+type Plan = { members:number[]; company?:string;area?:string;stage?:string;names:string[]; id:number; dept_id:number; kind:'project'|'post'; title:string; due:string; channel:string; finished:boolean };
 
 function Employees({me,meta,dname,refreshMeta}:ViewProps) {
   const del=useContext(Del);
@@ -793,12 +782,14 @@ function Planner({kind,me,meta,dname}:ViewProps & {kind:Plan['kind']}) {
   const items=data?.filter(p=>p.kind===kind && (!posts||(p.due.startsWith(month)&&(!channel||p.channel===channel))))||[];
   const first=new Date(month+'-01T12:00:00');
   const days=new Date(first.getFullYear(),first.getMonth()+1,0).getDate();
+  const [assignment,assign]=useState<Fields|null>(null);
   const edit=posts?me.marketing:me.role!=='worker';
   const shift=(n:number)=>{first.setMonth(first.getMonth()+n);setDate(first.toLocaleDateString('sv-SE'))};
   async function save(path:string,body:unknown,form?:HTMLFormElement){
     try{await api(path,body);form?.reset();if(form){setMembers([]);filterChannel('')}setMessage('');await load()}catch(e){setMessage(msgOf(e))}
   }
   return <>
+    {assignment&&data&&goals&&<Assignment initial={assignment} records={[]} meta={me.role==='admin'?meta:{...meta,users:meta.users.filter(u=>u.dept_id===me.dept_id)}} projects={data} goals={goals} close={()=>assign(null)} saved={()=>{assign(null);window.dispatchEvent(new Event('work-update'))}}/>}
     {posts&&<div className="head"><h2>Marketing schedule</h2><span className="mute">Content calendar · Marketing</span></div>}
     <div className="stats">{[[posts?'Posts this month':'Projects',items.length],[posts?'Scheduled':'In progress',items.filter(p=>!p.finished).length],[posts?'Published':'Completed',items.filter(p=>p.finished).length],['Overdue',items.filter(p=>!p.finished&&p.due&&p.due<todayStr()).length]].map(([title,total])=><div key={title}><span>{title}</span><b>{total}</b></div>)}</div>
     {edit&&<details className="card composer" open={!posts}><summary>{posts?'Schedule content':'New project'}</summary>
@@ -828,8 +819,10 @@ function Planner({kind,me,meta,dname}:ViewProps & {kind:Plan['kind']}) {
         const linked=goals?.filter(g=>g.project_id===p.id)||[];
         return <article className="plan" key={p.id}>
           <div><strong>{p.title}</strong><div>{[p.company,p.area,p.names.join(', ')].filter(Boolean).join(' · ')}</div><div className="mute">{p.due||'No deadline'} · {dname(p.dept_id)} {p.channel} · {p.finished?(posts?'Published':'Completed'):(posts?'Scheduled':p.stage==='Completed'?'Active':p.stage||'Active')}</div>
-          {!posts&&(!linked.length?'No goals linked':linked.map(g=><div key={g.id}>{g.title} · {g.done}/{g.total} tasks complete</div>))}</div>
-          {edit&&(me.role==='admin'||p.dept_id===me.dept_id)&&<div className="row"><Remove kind="plan" id={p.id} name={p.title}/><button className="b ghost sm" onClick={()=>save('plans/status',{id:p.id,finished:!p.finished})}>{p.finished?'Reopen':posts?'Mark published':'Complete'}</button></div>}
+          {!posts&&(!linked.length?'No goals linked':linked.map(g=><div className="goalBranch" key={g.id}><b>{g.title}</b> · {g.done}/{g.total} tasks complete
+            {g.instructions&&<div className="assignmentNote">{g.instructions}</div>}
+            {edit&&!p.finished&&p.dept_id===me.dept_id&&<button className="b ghost sm" onClick={()=>assign({project:String(p.id),goal:String(g.id)})}>+ Task</button>}</div>))}</div>
+          {edit&&(me.role==='admin'||p.dept_id===me.dept_id)&&<div className="row">{!posts&&!p.finished&&<button className="b sm" onClick={()=>assign({mode:"goal",project:String(p.id)})}>+ Goal</button>}<Remove kind="plan" id={p.id} name={p.title}/><button className="b ghost sm" onClick={()=>save('plans/status',{id:p.id,finished:!p.finished})}>{p.finished?'Reopen':posts?'Mark published':'Complete'}</button></div>}
         </article>
       })}
     </div>

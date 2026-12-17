@@ -118,11 +118,11 @@ async function runRecurring() {
   const now = new Date(), today = ymd(now);
   if (isOff(today)) return;
   const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
-  for (const r of await all<Recurring>('SELECT * FROM recurring WHERE last_run IS NULL OR last_run<?', today)) {
+  for (const r of await all<Recurring>('SELECT r.* FROM recurring r LEFT JOIN goals g ON r.goal_id=g.id LEFT JOIN plans p ON p.id=g.project_id WHERE (r.last_run IS NULL OR r.last_run<?) AND (r.goal_id IS NULL OR p.finished=false)', today)) {
     const due = r.freq === 'daily' || (r.freq === 'weekly' && now.getDay() === r.dow) || (r.freq === 'monthly' && now.getDate() === Math.min(r.dom ?? 1, lastDay));
     if (!due) continue;
     if (!(await all('UPDATE recurring SET last_run=? WHERE id=? AND (last_run IS NULL OR last_run<?) RETURNING id', today, r.id, today)).length) continue;
-    await run('INSERT INTO tasks(dept_id,title,assignee_id,priority,due,created_by,updated) VALUES(?,?,?,?,?,?,?)', r.dept_id, r.title, r.assignee_id, r.priority, today, r.created_by, today);
+    await run('INSERT INTO tasks(dept_id,title,assignee_id,priority,due,created_by,updated,goal_id,instructions,project_id) VALUES(?,?,?,?,?,?,?,?,?,(SELECT project_id FROM goals WHERE id=?))', r.dept_id, r.title, r.assignee_id, r.priority, today, r.created_by, today,r.goal_id,r.instructions,r.goal_id);
     await notify(r.assignee_id, `New repeating task: ${r.title}`);
   }
 }
@@ -130,7 +130,7 @@ async function runRecurring() {
 const workDays = (from: string, to: string) => { let n = 0; for (let d = from; d <= to; d = addDays(d, 1)) if (!isOff(d)) n++; return n; };
 const usedPaid = async (uid: number) => (await one<{ n: number }>("SELECT COALESCE(SUM(days),0)::int AS n FROM leaves WHERE user_id=? AND type='paid' AND status IN('pending','approved') AND from_date LIKE ?", uid, ymd(new Date()).slice(0, 4) + '-%'))!.n;
 
-const taskSelect = `SELECT ARRAY(SELECT m.name FROM tasks sibling JOIN users m ON m.id=sibling.assignee_id WHERE sibling.batch=t.batch ORDER BY m.name) team,t.id,t.dept_id,t.goal_id,t.title,t.assignee_id,t.priority,t.due,t.status,t.note,t.created_by,t.updated,(t.proof IS NOT NULL) AS has_proof, a.name AS assignee, d.name AS dept, g.title AS goal,coalesce(t.project_id,g.project_id) AS project_id,pr.title AS project,
+const taskSelect = `SELECT ARRAY(SELECT m.name FROM tasks sibling JOIN users m ON m.id=sibling.assignee_id WHERE sibling.batch=t.batch ORDER BY m.name) team,t.id,t.dept_id,t.goal_id,t.title,t.assignee_id,t.priority,t.due,t.status,t.note,t.instructions,t.created_by,t.updated,(t.proof IS NOT NULL) AS has_proof, a.name AS assignee, d.name AS dept, g.title AS goal,coalesce(t.project_id,g.project_id) AS project_id,pr.title AS project,
  coalesce(nullif(pr.details->>'business','')::int,t.business_id) AS business_id,coalesce(nullif(pr.details->>'vertical','')::int,t.vertical_id) AS vertical_id,
  org.title AS company,unit.title AS area FROM tasks t
   JOIN users a ON a.id=t.assignee_id JOIN departments d ON d.id=t.dept_id LEFT JOIN goals g ON g.id=t.goal_id
@@ -157,7 +157,7 @@ const KINDS: Record<ItemKind, Kind> = {
   notification:{ t:'notifications', label:()=> 'notification', can:(u,r)=>r.user_id===u.id },
   leave:{ t:'leaves', label:r=>'leave '+r.from_date, can:u=>u.role==='admin' },
   task: { t: 'tasks', label: r => `task "${r.title}"`, can: sameDept },
-  goal: { t: 'goals', label: r => `goal "${r.title}"`, can: sameDept, deps: [['tasks', 'goal_id', 'unlink']] },
+  goal: { t: 'goals', label: r => `goal "${r.title}"`, can: sameDept, deps: [['tasks', 'goal_id', 'unlink'],['recurring','goal_id']] },
   recurring: { t: 'recurring', label: r => `repeating task "${r.title}"`, can: sameDept },
   notice: { t: 'notices', label: () => 'notice', can: (u,r) => u.role === 'admin'||u.id===r.created_by },
   shift: { t: 'shifts', label: r => `shift "${r.name}"`, can: u => u.role === 'admin', deps: [['users', 'shift_id', 'unlink']] },
@@ -207,6 +207,23 @@ const NUM_KEYS = ['pf_pct', 'esi_pct', 'tds_pct', 'prof_tax', 'leave_allowance',
 const TIME_KEYS = ['in_from', 'in_to', 'out_from', 'out_to'] as const;
 const SETTING_KEYS = ['strict_checkin', ...TIME_KEYS, 'office_lat', 'office_lng', ...NUM_KEYS];
 
+async function taskParent(q:Query,u:SessionUser,b:Body){
+  need(+b.goal_id>0,'Choose a goal for this task');
+  const [goal]=await q('SELECT * FROM goals WHERE id=? FOR SHARE',+b.goal_id);
+  need(goal?.project_id,'Choose a goal under an active project');
+  allow(sameDept(u,goal));
+  const projectId=goal.project_id;
+  need(!b.project_id||+b.project_id===projectId,'Choose a goal in this project');
+  const [plan]=await q("SELECT * FROM plans WHERE kind='project' AND id=? AND NOT finished FOR SHARE",projectId);
+  need(plan,'Choose an active project');
+  allow(sameDept(u,plan));
+  return {goal,projectId};
+}
+function assignmentNotes(b:Body) {
+  const notes=String(b.instructions??'').trim();
+  need(notes.length<=3000,'Keep instructions within 3,000 characters');
+  return notes;
+}
 async function recipients(q:Query,u:SessionUser,b:Body,required=false) {
   const input=b.members ?? (b.assignee_id?[b.assignee_id]:[]);
   need(Array.isArray(input) && input.every(Number.isSafeInteger),'Select employees');
@@ -468,7 +485,7 @@ const routes: Record<string, Handler> = {
     for (const t of ['departments', 'shifts', 'goals', 'recurring', 'leaves', 'adjustments', 'notices', 'plans', 'ledger','workspace']) data[t] = await all(`SELECT * FROM ${t} ORDER BY id`);
     data.users = await all('SELECT id,name,username,role,dept_id,hr,remote,salary,shift_id,phone,created FROM users ORDER BY id');
     data.attendance = await all('SELECT user_id,date,check_in,check_out,leave,manual,early_reason,early_status,in_lat,in_lng,in_acc,out_lat,out_lng,out_acc FROM attendance ORDER BY date,user_id');
-    data.tasks = await all('SELECT id,batch,dept_id,goal_id,project_id,business_id,vertical_id,title,assignee_id,priority,due,status,note,updated FROM tasks ORDER BY id');
+    data.tasks = await all('SELECT id,batch,dept_id,goal_id,project_id,business_id,vertical_id,title,assignee_id,priority,due,status,note,instructions,updated FROM tasks ORDER BY id');
     data.settings = await all("SELECT key,value FROM settings WHERE key!='office_secret'");
     return { __file: `ems-backup-${ymd(new Date())}.json`, type: 'application/json', body: JSON.stringify(data, null, 1) } satisfies FileOut;
   },
@@ -773,7 +790,7 @@ const routes: Record<string, Handler> = {
     return {ok:true};
   },
   'GET /api/goals': async (req, res, u): Promise<Goal[]> => {
-    const base = `SELECT g.*, ARRAY(SELECT name FROM users WHERE id=ANY(g.members) ORDER BY name) names, d.name AS dept,
+    const base = `SELECT g.*, (SELECT title FROM plans WHERE id=g.project_id) AS project, ARRAY(SELECT name FROM users WHERE id=ANY(g.members) ORDER BY name) names, d.name AS dept,
       (SELECT COUNT(*)::int FROM tasks WHERE goal_id=g.id) AS total,
       (SELECT COUNT(*)::int FROM tasks WHERE goal_id=g.id AND status='done') AS done,
       (SELECT COUNT(*)::int FROM tasks WHERE goal_id=g.id AND status='submitted') AS submitted,
@@ -785,14 +802,16 @@ const routes: Record<string, Handler> = {
   'POST /api/goals': async (req, res, u, b) => {
     allow(u.role !== 'worker');
     need(String(b.title || '').trim(), 'title required');
-    const dept = u.role === 'admin' ? +b.dept_id : u.dept_id;
-    need(await one('SELECT 1 AS x FROM departments WHERE id=?', dept), 'Select a department');
+    need(+b.project_id>0,'Choose a project for this goal');
     need(DATE.test(b.start_date || '') && DATE.test(b.end_date || ''), 'start and end date required');
     need(b.end_date >= b.start_date, 'end date is before start date');
-    if (b.project_id) need(await one("SELECT id FROM plans WHERE id=? AND dept_id=? AND kind='project' AND NOT finished", +b.project_id, dept), 'Choose an active project in this department');
     await tx(async q=>{
+      const [project]=await q("SELECT * FROM plans WHERE id=? AND kind='project' AND NOT finished FOR SHARE",+b.project_id);
+      need(project,'Choose an active project');
+      allow(sameDept(u,project));
+      const dept=project.dept_id;
       const people=await recipients(q,u,b);
-      await q('INSERT INTO goals(dept_id,title,start_date,end_date,created_by,project_id,members) VALUES(?,?,?,?,?,?,?)',dept,b.title.trim(),b.start_date,b.end_date,u.id,+b.project_id||null,people.map(p=>p.id));
+      await q('INSERT INTO goals(dept_id,title,start_date,end_date,created_by,project_id,members,instructions) VALUES(?,?,?,?,?,?,?,?)',dept,b.title.trim(),b.start_date,b.end_date,u.id,project.id,people.map(p=>p.id),assignmentNotes(b));
       for(const p of people) await alertMember(q,p.id,'New goal from '+u.name+' · '+b.title);
     });
     return { ok: true };
@@ -811,22 +830,12 @@ const routes: Record<string, Handler> = {
     need(!b.due || DATE.test(b.due),'Choose a due date');
     await tx(async q=>{
       const people=await recipients(q,u,b,true);
-      const [goal]=b.goal_id?await q('SELECT * FROM goals WHERE id=?',+b.goal_id):[];
-      if(b.goal_id) allow(goal && sameDept(u,goal));
-      const projectId=+b.project_id||goal?.project_id||null;
-      if(projectId){
-        const [plan]=await q("SELECT * FROM plans WHERE kind='project' AND id=? AND NOT finished",projectId);
-        allow(plan && sameDept(u,plan));
-        if(goal)need(goal.project_id===projectId,'Choose a goal in this project');
-      }
-      const business=projectId?null:+b.business||null,vertical=projectId?null:+b.vertical||null;
-      if(business||vertical)allow(u.role==='admin');
-      if(business)need((await q("SELECT id FROM workspace WHERE kind='Business' AND id=?",business)).length,'Company not found');
-      if(vertical)need((await q("SELECT id FROM workspace WHERE kind='Vertical' AND id=? AND fields->>'business'=?",vertical,String(business))).length,'Work area does not belong to this company');
+      const {goal,projectId}=await taskParent(q,u,b);
+      const instructions=assignmentNotes(b);
       const batch=crypto.randomUUID();
       for(const person of people){
-        await q('INSERT INTO tasks(dept_id,goal_id,title,assignee_id,priority,due,created_by,updated,batch,project_id,business_id,vertical_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
-          person.dept_id,goal?.id||null,b.title.trim(),person.id,b.priority,b.due||goal?.end_date||null,u.id,ymd(new Date()),batch,projectId,business,vertical);
+        await q('INSERT INTO tasks(dept_id,goal_id,title,assignee_id,priority,due,created_by,updated,batch,project_id,instructions) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+          person.dept_id,goal?.id||null,b.title.trim(),person.id,b.priority,b.due||goal?.end_date||null,u.id,ymd(new Date()),batch,projectId,instructions);
         await alertMember(q,person.id,'New task from '+u.name+' · '+b.title.trim());
       }
     });
@@ -875,7 +884,8 @@ const routes: Record<string, Handler> = {
     need(['daily', 'weekly', 'monthly'].includes(b.freq), 'pick how often');
     const dow = b.freq === 'weekly' ? Math.min(6, Math.max(0, +b.dow || 1)) : null, dom = b.freq === 'monthly' ? Math.min(31, Math.max(1, +b.dom || 1)) : null;
     await tx(async q=>{
-      for(const a of await recipients(q,u,b,true)) await q('INSERT INTO recurring(dept_id,title,assignee_id,priority,freq,dow,dom,created_by) VALUES(?,?,?,?,?,?,?,?)', a.dept_id, b.title.trim(), a.id, b.priority, b.freq, dow, dom, u.id);
+      const {goal}=await taskParent(q,u,b);
+      for(const a of await recipients(q,u,b,true)) await q('INSERT INTO recurring(dept_id,title,assignee_id,priority,freq,dow,dom,created_by,goal_id,instructions) VALUES(?,?,?,?,?,?,?,?,?,?)', a.dept_id, b.title.trim(), a.id, b.priority, b.freq, dow, dom, u.id,goal.id,assignmentNotes(b));
     });
     return { ok: true };
   },

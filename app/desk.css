@@ -188,3 +188,21 @@
 .unit article{border:none;background:var(--bg);border-radius:12px;padding:14px;margin:0 0 10px}
 @media(max-width:1100px){.companyTiles{grid-template-columns:minmax(0,1fr);gap:0}}
 @media(max-width:650px){.unit .deskRow,.profileList .deskRow{flex-wrap:wrap}.unit .grow{flex-basis:100%}.companyCard .deskHeading .grow{min-width:130px}.profileList .deskRow .grow{min-width:120px}}
+
+/* Project and goal hierarchy */
+.workPath,.assignmentNote{border-left:3px solid var(--brand);border-radius:0 9px 9px 0;padding:10px 13px;line-height:1.5;background:var(--soft);overflow-wrap:anywhere}
+.workPath{font-weight:600;font-size:14px}
+.assignmentNote{white-space:pre-wrap;font-weight:400;font-size:14px;margin:7px 0;text-align:left;max-width:100%}
+.projectTree{padding:8px 0 16px;border-top:1px solid var(--line)}
+.projectTree>.deskRow{flex-wrap:wrap}
+.projectTree>.deskRow>.grow{min-width:min(100%,205px)}
+.goalBranch{padding:12px 15px;margin:10px 0;border:1px solid var(--line);border-radius:12px;overflow-wrap:anywhere}
+.projectTree>.goalBranch{margin-left:clamp(8px,2vw,32px);border-left:3px solid var(--brand)}
+.goalBranch .deskHeading{margin:0}
+.goalBranch summary{cursor:pointer;color:var(--mute);font-size:13px;padding:8px 0 2px}
+.goalBranch strong{display:block}
+.goalBranch .grow{min-width:min(100%,135px)}
+.deskDialog textarea{resize:vertical}
+@media(max-width:600px){.plan:has(.goalBranch){align-items:stretch;flex-direction:column}.goalBranch{padding:10px}.gh{flex-wrap:wrap}}
+
+.repeatNotes{padding:10px;font:400 16px/1.5 var(--sans),sans-serif;border:1px solid var(--line);background:var(--surface);color:var(--ink);border-radius:10px;resize:vertical}

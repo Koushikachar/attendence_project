@@ -6,7 +6,7 @@ import {api,msgOf,useData} from './client';
 
 export type Fields=Record<string,string>;
 export type Entry={id?:number;kind:string;day:string;title:string;status:string;fields:Fields;owner?:number;author?:string;members?:number[]};
-export type Project={id:number;kind:string;title:string;due:string;finished:boolean;members:number[];names:string[];dept_id:number;details?:Fields};
+export type Project={company?:string;area?:string;id:number;kind:string;title:string;due:string;finished:boolean;members:number[];names:string[];dept_id:number;details?:Fields};
 export const today=()=>new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Kolkata'});
 export const dateLabel=(d:string)=>new Date(d+'T12:00:00').toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'});
 export const blank=(kind:string,day=today(),fields:Fields={}):Entry=>({kind,day,title:'',fields,status:''});
@@ -96,34 +96,48 @@ export function Reports({me,meta}:{me:Me;meta:Meta}){
  </div>
 }
 
-export function Assignment({meta,goals,close,saved,records,projects,initial}:{meta:Meta;goals:Goal[];records:Entry[];projects:Project[];initial:Fields;close:()=>void;saved:()=>void}){
+export function Assignment({meta,goals,close,saved,records,projects,initial}:{meta:Meta;goals:Goal[];records:Entry[];projects:Project[];initial:Fields;close:()=>void;saved:(goal:boolean)=>void}){
  const [error,warn]=useState(''),[busy,setBusy]=useState(false);
- const [business,setBusiness]=useState(initial.business||''),[area,setArea]=useState(initial.vertical||''),[project,setProject]=useState(initial.project||'');
- const available=projects.filter(p=>!p.finished&&(!business||p.details?.business===business)&&(!area||p.details?.vertical===area));
- const eligible=goals.filter(g=>project?g.project_id===+project:!business||available.some(p=>p.id===g.project_id));
+ const available=projects.filter(p=>p.kind==='project'&&!p.finished&&(!initial.business||p.details?.business===initial.business)&&(!initial.vertical||p.details?.vertical===initial.vertical)&&(!initial.project||p.id===+initial.project));
+ const eligible=goals.filter(g=>available.some(p=>p.id===g.project_id)&&(!initial.goal||g.id===+initial.goal));
+ const creating=initial.mode==='goal'||!eligible.length;
+ const parents=creating?available:eligible;
+ const [choice,choose]=useState('');
+ const parent=parents.find(p=>String(p.id)===choice)??(parents.length===1?parents[0]:undefined);
+ const goal=creating?undefined:eligible.find(g=>g.id===parent?.id);
+ const project=available.find(p=>p.id===(creating?parent?.id:goal?.project_id));
+ const context=[project?.company,project?.area,project?.title,goal?.title].filter(Boolean);
  async function submit(ev:FormEvent<HTMLFormElement>){
    ev.preventDefault();
+   if(!parent)return;
    const data=new FormData(ev.currentTarget);
    setBusy(true);
    try{
-     await api('tasks',{...Object.fromEntries(data),members:data.getAll('members').map(Number)});
-     saved();
+     await api(creating?'goals':'tasks',{...Object.fromEntries(data),[creating?'project_id':'goal_id']:parent.id,members:data.getAll('members').map(Number)});
+     saved(creating);
    }catch(e){warn(msgOf(e))}finally{setBusy(false)}
  }
- return <Modal title="Assign a task" close={close}>
+ return <Modal title={creating?'Add goal':'Assign task'} close={close}>
+  {!available.length?<p>Create or reopen a project in this work area before adding goals and tasks.</p>:
    <form className="deskFields" onSubmit={submit}>
-    <label className="wide">Task title<input required autoFocus name="title" maxLength={240}/></label>
-    <label>Priority<select name="priority" defaultValue="important"><option value="very_important">Urgent</option><option value="important">Important</option><option value="less_important">Low</option><option value="optional">Optional</option></select></label>
-    <label>Due date<input type="date" name="due" defaultValue={today()}/></label>
-    <label>Company<select name="business" value={business} onChange={e=>{setBusiness(e.target.value);setArea('');setProject('')}}><option value="">Any company</option>{records.filter(r=>r.kind==='Business').map(r=><option key={r.id} value={r.id}>{r.title}</option>)}</select></label>
-    <label>Work area<select name="vertical" value={area} onChange={e=>{setArea(e.target.value);setProject('')}}><option value="">All work areas</option>{records.filter(r=>r.kind==='Vertical'&&r.fields.business===business).map(r=><option key={r.id} value={r.id}>{r.title}</option>)}</select></label>
-    <label>Project<select name="project_id" value={project} onChange={e=>setProject(e.target.value)}><option value="">No project</option>{available.map(p=><option key={p.id} value={p.id}>{p.title}</option>)}</select></label>
-    <label>Linked goal<select name="goal_id" key={business+'-'+area+'-'+project}><option value="">No goal</option>{eligible.map(g=><option key={g.id} value={g.id}>{g.dept} · {g.title}</option>)}</select></label>
-    <fieldset className="members"><legend>Assign to one or more employees</legend>
+    {creating&&initial.mode!=='goal'&&<div className="wide">Create the first goal for this project before assigning tasks.</div>}
+    {parents.length>1&&<label className="wide">{creating?'Project':'Goal'}
+      <select required value={choice} onChange={e=>choose(e.target.value)}>
+        <option value="">Choose {creating?'a project':'a goal'}</option>
+        {parents.map(p=><option key={p.id} value={p.id}>{['project' in p?p.project:p.company,p.title].filter(Boolean).join(' / ')}</option>)}
+      </select></label>}
+    {project&&<div className="wide workPath">{context.join('  ›  ')}</div>}
+    <label className="wide">{creating?'Goal':'Task'} title<input required autoFocus name="title" maxLength={240}/></label>
+    {creating?<><label>Start date<input required type="date" name="start_date" defaultValue={today()}/></label>
+      <label>Finish by<input required type="date" name="end_date" key={project?.id} defaultValue={project?.due&&project.due>=today()?project.due:''}/></label></>:
+     <><label>Priority<select name="priority" defaultValue="important"><option value="very_important">Urgent</option><option value="important">Important</option><option value="less_important">Low</option><option value="optional">Optional</option></select></label>
+     <label>Due date<input type="date" name="due" key={goal?.id} defaultValue={goal?.end_date||''}/></label></>}
+    <fieldset className="members wide"><legend>Assign to employees</legend>
      {meta.users.filter(u=>u.role!=='admin').map(u=><label key={u.id}><input type="checkbox" name="members" value={u.id}/>{u.name} · {records.find(p=>p.kind==="Team profile"&&p.fields.link===String(u.id))?.fields.job||meta.departments.find(d=>d.id===u.dept_id)?.name}</label>)}
     </fieldset>
+    <label className="wide">Assignment notes (optional)<textarea name="instructions" rows={3} maxLength={3000} placeholder="Key details, links or instructions for the team"/></label>
     {error&&<div role="alert" className="err wide">{error}</div>}
-    <div className="deskActions wide"><button className="b ghost" type="button" onClick={close}>Cancel</button><button disabled={busy} className="b">Assign task</button></div>
-   </form>
+    <div className="deskActions wide"><button className="b ghost" type="button" onClick={close}>Cancel</button><button disabled={busy} className="b">{creating?'Save goal':'Assign task'}</button></div>
+   </form>}
  </Modal>
 }
