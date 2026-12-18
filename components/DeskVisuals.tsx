@@ -37,15 +37,15 @@ export function Financials({rows,ledger,mode,setMode,month,setMonth,more,edit,sc
  </section>
 }
 
-export function Timer(){
- const [end,setEnd]=useState(0),[remaining,setRemaining]=useState(1500);
+export function Timer({minutes}:{minutes:number}){
+ const [end,setEnd]=useState(0),[remaining,setRemaining]=useState(minutes*60);
  useEffect(()=>{
   if(!end)return;
   const id=setInterval(()=>{const next=Math.max(0,Math.ceil((end-Date.now())/1000));setRemaining(next);if(!next)setEnd(0)},250);
   return ()=>clearInterval(id)
  },[end]);
  return <section className="panel timer"><span>Focus timer</span><b>{String(Math.floor(remaining/60)).padStart(2,'0')}:{String(remaining%60).padStart(2,'0')}</b>
- <div className="deskActions"><button className="b sm" disabled={!remaining} onClick={()=>setEnd(end?0:Date.now()+remaining*1000)}>{end?'Pause':remaining===1500?'Start 25 min':'Resume'}</button><button className="b ghost sm" onClick={()=>{setEnd(0);setRemaining(1500)}}>Reset</button></div></section>
+ <div className="deskActions"><button className="b sm" disabled={!remaining} onClick={()=>setEnd(end?0:Date.now()+remaining*1000)}>{end?'Pause':remaining===minutes*60?'Start '+minutes+' min':'Resume'}</button><button className="b ghost sm" onClick={()=>{setEnd(0);setRemaining(minutes*60)}}>Reset</button></div></section>
 }
 
 export function Skyline(){

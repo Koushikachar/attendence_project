@@ -48,6 +48,11 @@ CREATE TABLE IF NOT EXISTS recurring(id SERIAL PRIMARY KEY, dept_id INTEGER NOT 
   assignee_id INTEGER NOT NULL REFERENCES users(id), priority TEXT NOT NULL, freq TEXT NOT NULL CHECK(freq IN('daily','weekly','monthly')),
   dow INTEGER, dom INTEGER, last_run TEXT, created_by INTEGER);
 CREATE TABLE IF NOT EXISTS notifications(id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), text TEXT NOT NULL, created TIMESTAMPTZ NOT NULL DEFAULT now(), is_read BOOLEAN NOT NULL DEFAULT false);
+-- Keep the original login usable while issuing the new employee ID.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS d2h_id TEXT UNIQUE;
+UPDATE users u SET d2h_id='D2H-'||substr(u.username,5)
+  WHERE u.role='worker' AND u.username LIKE 'EMP-%' AND u.d2h_id IS NULL
+  AND NOT EXISTS(SELECT 1 FROM users x WHERE x.username='D2H-'||substr(u.username,5));
 ALTER TABLE users ADD COLUMN IF NOT EXISTS shift_id INTEGER REFERENCES shifts(id) ON DELETE SET NULL;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS hr BOOLEAN NOT NULL DEFAULT false,
   ADD COLUMN IF NOT EXISTS remote BOOLEAN NOT NULL DEFAULT false;

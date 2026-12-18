@@ -13,6 +13,7 @@ type SetErr = (message: string) => void;
 const Del = createContext<(kind: ItemKind, id: number, warn?: string) => void>(() => {});
 
 import {api,useData,msgOf} from './client';
+const idPrefix=(role:string)=>role==='manager'?'D2H-MGR-':role==='hr'?'D2H-HR-':'D2H-';
 const roleLabel = (role: Me['role'], hr = false) =>
   hr ? 'HR & Finance' : ({ admin: 'Administrator', manager: 'Manager', worker: 'Employee' })[role];
 
@@ -65,8 +66,8 @@ export default function App() {
     catch { setMe(null); }
   }, []);
   useEffect(() => { boot(); }, [boot]);
-  useEffect(() => { if (!me) return; const i = setInterval(() => api<Me>('me').then(m=>{if(m.role!==me.role||m.hr!==me.hr||m.remote!==me.remote||m.department!==me.department){setMe(m);void refreshMeta()}}).catch(e => e.status === 401 && setMe(null)), 60000); return () => clearInterval(i); }, [me]); // heartbeat = online
-  const refreshMeta = async () => setMeta(await api<Meta>('meta'));
+  useEffect(() => { if (!me) return; const i = setInterval(() => api<Me>('me').then(m=>{if(m.role!==me.role||m.hr!==me.hr||m.remote!==me.remote||m.department!==me.department||JSON.stringify(m.config)!==JSON.stringify(me.config)){setMe(m);void refreshMeta()}}).catch(e => e.status === 401 && setMe(null)), 60000); return () => clearInterval(i); }, [me]); // heartbeat = online
+  const refreshMeta = async () => {setMeta(await api<Meta>('meta'));setMe(await api<Me>('me'))};
 
   if (me === undefined) return <div className="startup" role="status">Opening Employee Management System…</div>;
   if (me === null) return <Login onDone={boot} />;
@@ -80,6 +81,10 @@ export default function App() {
   if(me.finance) tabs.splice(2,0,'Employees','Accounts & GST');
   if(me.role==='manager') tabs.push('Payslip');
   if(me.technology) tabs.unshift('Tech overview');
+  if(me.role==='worker'){
+    const primary=['Dashboard','Today','Projects','My tasks'];
+    tabs.splice(0,tabs.length,...primary,...tabs.filter(t=>!primary.includes(t)));
+  }
   const isAdmin=me.role==='admin';
   if(isAdmin) tabs.splice(0,tabs.length,...Object.values(groups).flat());
   else tabs.push('Daily reports');
@@ -114,7 +119,7 @@ export default function App() {
   icon['Accounts & GST']='M5 4h14M5 9h14M8 4a5 5 0 010 10H5l9 7';
   Object.assign(icon,paths);
   const navBtn = (t: string) => <button key={t} className={t === cur ? 'on' : ''} aria-current={t === cur ? 'page' : undefined} onClick={() => { setTab(t); setMore(false); window.scrollTo(0, 0); }}><Ico d={icon[t]} />{isAdmin?names[t]||t:t}</button>;
-  const renderView=View?<View key={cur+':'+rev} {...ctx}/>:null;
+  const renderView=me.role==='worker'&&cur==='Dashboard'?<EmployeeDashboard me={me} go={setTab}/>:View?<View key={cur+':'+rev} {...ctx}/>:null;
   const openPage=(p:string)=>{setTab(p);setMore(false);window.scrollTo(0,0)};
   return <div className={isAdmin?'shell adminShell':'shell'}>
     <aside className="side">
@@ -134,7 +139,7 @@ export default function App() {
         table={(rows,reload)=><TaskTable list={rows} review onChange={reload}/>}
         tools={<><div className="undo noprint">{!!hist.undo.length&&<button className="b ghost sm" onClick={undo}>Undo</button>}{!!hist.redo.length&&<button className="b ghost sm" onClick={redo}>Redo</button>}</div><Bell/></>}>
         {renderView}</AdminDesk></Del.Provider>:<>
-      <div className="top"><h1>{cur==='Dashboard'?(me.hr?'HR & Finance dashboard':me.role==='admin'?'Administrator dashboard':'Team dashboard'):cur}</h1><time>{new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}</time>
+      <div className="top"><h1>{cur==='Dashboard'?(me.role==='worker'?'My dashboard':me.hr?'HR & Finance dashboard':me.role==='admin'?'Administrator dashboard':'Team dashboard'):cur}</h1><time>{new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}</time>
         {(me.role !== 'worker'||me.marketing) && <div className="undo noprint"><button className="b ghost sm" disabled={!hist.undo.length} onClick={undo} title="Undo (Ctrl+Z)" aria-label="Undo"><Ico d="M9 14L4 9l5-5M4 9h10.5a5.5 5.5 0 010 11H11" /></button>
           <button className="b ghost sm" disabled={!hist.redo.length} onClick={redo} title="Redo (Ctrl+Y)" aria-label="Redo"><Ico d="M15 14l5-5-5-5M20 9H9.5a5.5 5.5 0 000 11H13" /></button></div>}<Bell /></div>
       <Del.Provider value={del}>{renderView}</Del.Provider></>}
@@ -303,6 +308,67 @@ function RemoveSelfie({uid,date,name,reload}:{uid:number;date:string;name:string
   </div>
 }
 
+function EmployeeDashboard({me,go}:{me:Me;go:(tab:string)=>void}){
+  const [plans,,projectError]=useData<Plan[]>('plans');
+  const [goals,,goalError]=useData<Goal[]>('goals');
+  const [tasks,,taskError]=useData<Task[]>('tasks');
+  const [attendance]=useData<TodayRow[]>('today');
+  const [section,select]=useState('Tasks');
+  const [showDone,toggle]=useState(false);
+  const error=taskError||goalError||projectError;
+  if(error)return <div role="alert" className="card err">{error}</div>;
+  if(!tasks||!goals||!plans)return <div role="status" className="card">Loading your work…</div>;
+  const projects=plans.filter(p=>p.kind==='project'&&!p.finished);
+  const active=goals.filter(g=>!g.total||g.done<g.total);
+  const open=tasks.filter(t=>t.status==='open'||t.status==='not_done');
+  const submitted=tasks.filter(t=>t.status==='submitted');
+  const mine=attendance?.find(r=>r.id===me.id);
+  const today=todayStr();
+  const due=open.filter(t=>t.due===today).length;
+  const late=open.filter(t=>t.due&&t.due<today).length;
+  const sections=[
+    {name:'Projects',count:projects.length,detail:'Active projects',path:'M3 19V5h6l2 3h10v11H3Z'},
+    {name:'Goals',count:active.length,detail:'In progress',path:'M21 12a9 9 0 11-18 0 9 9 0 0118 0M16 12a4 4 0 11-8 0 4 4 0 018 0M12 12 21 3'},
+    {name:'Tasks',count:open.length,detail:due+' due today · '+late+' overdue',path:'M9 11l3 3 8-8M20 12v7a2 2 0 01-2 2H6a2 2 0 01-2-2V7a2 2 0 012-2h9'}
+  ];
+  return <div className="employeeHome">
+    <header className="employeeWelcome">
+      <div><small>{me.department||'Employee'} · {me.remote?'Work from home':'Office'}</small>
+        <h2>Welcome, {me.name.split(' ')[0]}</h2>
+        <span>{open.length?open.length+' open '+(open.length===1?'task':'tasks'):'No open tasks'} · {submitted.length} awaiting review</span>
+      </div>
+      <button className="b" onClick={()=>go('Today')}>{!mine||mine.check_out||mine.status==='leave'?'Attendance':mine.check_in?'Check out':'Check in'} →</button>
+    </header>
+    <nav className="employeeStats" aria-label="Work summary">
+      {sections.map(s=><button key={s.name} aria-pressed={section===s.name} onClick={()=>select(s.name)}>
+        <span><Ico d={s.path}/>{s.name}</span><strong>{s.count}</strong><small>{s.detail}</small>
+      </button>)}
+    </nav>
+    <section className="card employeeList">
+      <div className="head"><h2>{section==='Tasks'?'My tasks':section==='Goals'?'Goals in progress':'Active projects'}</h2>
+        <button className="b ghost sm" onClick={()=>go(section==='Projects'?'Projects':'My tasks')}>View all →</button></div>
+      {section==='Projects'&&(projects.length?projects.map(p=><article key={p.id}><b>{p.title}</b>
+        <div className="mute">{[p.company,p.names.join(', '),p.due&&'Due '+p.due].filter(Boolean).join(' · ')}</div>
+        {p.instructions&&<p className="assignmentNote">{p.instructions}</p>}
+        <div className="projectCompletion"><progress aria-label={p.title} value={p.task_done} max={p.task_total||1}/>{p.task_done}/{p.task_total} tasks complete</div></article>):<p>No active projects.</p>)}
+      {section==='Goals'&&<GoalList goals={active}/>}
+      {section==='Tasks'&&<>
+        <div className="row"><button className="b sm" aria-pressed={!showDone} onClick={()=>toggle(false)}>To do · {open.length}</button>
+        <button className="b sm" aria-pressed={showDone} onClick={()=>toggle(true)}>In review · {submitted.length}</button></div>
+        {(showDone?submitted:open).length===0&&<p className="mute">{showDone?'No tasks awaiting review.':'You’re up to date.'}</p>}
+        {(showDone?submitted:open).map(t=><article key={t.id}>
+          <div className="mute">{[t.project,t.goal].filter(Boolean).join(' › ')}</div>
+          <div className="head"><h3>{t.title}</h3><Pill s={t.priority}/></div>
+          {t.instructions&&<div className="assignmentNote">{t.instructions}</div>}
+          {t.note&&<p>Review feedback · {t.note}</p>}
+          <div className="row"><span className={t.due&&t.due<today&&!showDone?'lateText':'mute'}>{!t.due?'No deadline':t.due===today?'Due today':(t.due<today&&!showDone?'Overdue · ':'Due ')+t.due}</span>
+          <Pill s={t.status}/><button className="b ghost sm" onClick={()=>go('My tasks')}>Open tasks →</button></div>
+        </article>)}
+      </>}
+    </section>
+  </div>
+}
+
 function Today({ me, dname }: ViewProps) {
   const [rows, load] = useData<TodayRow[]>('today');
   const [err, setErr] = useState(''), [busy, setBusy] = useState(false);
@@ -312,17 +378,18 @@ function Today({ me, dname }: ViewProps) {
   if (!rows) return null;
   const mine = rows.find(r => r.id === me.id), strict = me.config.strict;
   const done = () => { setErr(''); setSelfie(''); load(); };
-  const checkout = async () => { setBusy(true); try { await api('checkout', await where()); done(); } catch (e) { setErr(msgOf(e)); } finally { setBusy(false); } };
+  const checkout = async () => { setBusy(true); try { await api('checkout', me.config.locationRequired?await where():{}); done(); } catch (e) { setErr(msgOf(e)); } finally { setBusy(false); } };
   const checkin = async () => {
     setBusy(true);
     try {
-      await api('checkin', { selfie, ...(await where()) }); done();
+      await api('checkin', { selfie, ...(me.config.locationRequired?await where():{}) }); done();
     } catch (e) { setErr(msgOf(e)); } finally { setBusy(false); }
   };
   const pick = async (e: ChangeEvent<HTMLInputElement>) => { const f = e.target.files?.[0]; e.target.value=''; if (f) { try { setSelfie(await shrink(f)); setErr(''); } catch (x) { setErr(msgOf(x)); } } };
   const wa = (r: TodayRow) => `https://wa.me/${r.phone}?text=${encodeURIComponent(`Hi ${r.name}, you have not checked in yet today. Please check in.`)}`;
   return <>
-    {me.role !== 'admin' && <div className="card"><h2>My attendance today</h2>
+    {me.role !== 'admin' && <div className="card"><div className="head"><h2>My attendance today</h2><span className="pill done">{me.remote?'Work from home':'Office'}</span></div>
+      <p className="mute">{strict?'Selfie required at check-in. ':''}{!me.config.locationRequired?'No GPS needed for check-in or check-out.':me.config.gps?'Check in within the configured office radius. GPS is recorded at check-in and check-out.':'GPS is recorded at check-in and check-out.'}</p>
       <div className="clock" aria-label="Current time">{now.toLocaleTimeString()}</div>
       {strict && !mine?.check_in && mine?.status !== 'holiday' && mine?.status !== 'leave' && <div className="row" style={{ marginBottom: 12 }}>
         <label className="f">Selfie<span className="b ghost" style={{ display: 'inline-flex', alignItems: 'center', cursor: 'pointer' }}>{selfie ? 'Retake' : 'Take selfie'}
@@ -338,7 +405,7 @@ function Today({ me, dname }: ViewProps) {
         : <div className="row" style={{ marginTop: 12 }}><input aria-label="Reason for leaving early" placeholder="Reason for leaving early" style={{ flex: 1, minWidth: 180 }} value={reason} onChange={e => setReason(e.target.value)} />
           <button className="b ghost" disabled={!reason.trim()} onClick={async () => { try { await api('early', { reason }); setReason(''); load(); } catch (e) { setErr(msgOf(e)); } }}>Request early departure</button></div>)}
       {(mine?.in_loc || mine?.out_loc) && <div className="row" style={{ marginTop: 10 }}><Loc l={mine.in_loc} label="Check-in place" /><Loc l={mine.out_loc} label="Check-out place" /></div>}
-      <p className="mute" style={{ margin: '10px 0 0' }}>{strict ? 'Take a selfie, then check in. ' : ''}Allow location when asked: your exact place is saved with each check-in and check-out{me.remote ? '. You are set up for remote work' : me.config.gps ? ', and check-in works only near the office' : ''}. Mobile data is fine. <b>Full day:</b> check in {me.config.in_from}–{me.config.in_to} and check out {me.config.out_from}–{me.config.out_to} (later = overtime). Checking in after {me.config.in_to}, or leaving before {me.config.out_from} without approval = half day. No check-in = absent. Sunday is a holiday.</p>
+      <p className="mute" style={{ margin: '10px 0 0' }}><b>Full day</b> · check in {me.config.in_from}–{me.config.in_to} and check out {me.config.out_from}–{me.config.out_to} (later = overtime). Checking in after {me.config.in_to}, or leaving before {me.config.out_from} without approval = half day.</p>
       <div className="err" role="alert">{err}</div></div>}
     <Notices me={me} />
     {me.role !== 'worker' && rows.some(r => r.early?.status === 'pending' && r.id !== me.id) && <div className="card"><h2>Early departure requests</h2><table><tbody>
@@ -583,8 +650,10 @@ function Setup({ me, meta, dname, refreshMeta }: ViewProps) {
   const [dbi] = useData<DbInfo>('dbinfo');
   const [st, loadSt] = useData<Record<string, string>>('settings');
   const [stErr, setStErr] = useState('');
-  const saveSt = (patch: Record<string, unknown>) => async () => { try { await api('settings', patch); setStErr(''); loadSt(); } catch (e) { setStErr(msgOf(e)); } };
+  const [savedRule,setSavedRule]=useState(false);
+  const saveSt = (patch: Record<string, unknown>) => async () => { try { setSavedRule(false);await api('settings', patch); setStErr(''); await loadSt(); await refreshMeta(); setSavedRule(true); } catch (e) { setStErr(msgOf(e)); } };
   const [dn, setDn] = useState(''), [dErr, setDErr] = useState('');
+  const [createdId,setCreatedId]=useState('');
   const [uf, setUf] = useState({ name: '', username: '', password: '', role: 'worker', dept_id: String(meta.departments[0]?.id ?? ''), salary: '', phone: '', shift_id: '' }), [uErr, setUErr] = useState('');
   useEffect(() => { if (!meta.departments.some(d => d.id === +uf.dept_id)) setUf(f => ({ ...f, dept_id: String(meta.departments[0]?.id ?? '') })); }, [meta.departments]);
   const [sf, setSf] = useState({ name: '', start_time: '09:00', end_time: '18:00' }), [sErr, setSErr] = useState('');
@@ -597,11 +666,18 @@ function Setup({ me, meta, dname, refreshMeta }: ViewProps) {
     {dbi && <div className="card"><div className="head"><h2>Database</h2><a className="b ghost sm" href="/api/backup">Download backup (JSON)</a></div>
       <p style={{ margin: '0 0 8px' }}><b>{dbi.engine}</b> · {dbi.size_mb} MB · {dbi.where}</p>
       <p className="mute" style={{ margin: 0 }}>Everything you enter is saved here: {Object.entries(dbi.counts).map(([k, v]) => `${v} ${k}`).join(' · ')}. Selfies and task photos are stored too (not in the backup file). To keep a second copy, download a backup regularly or copy the pgdata folder while the app is stopped.</p></div>}
-    {st && <div className="card"><h2>Check-in rules</h2>
+    {st && <div className="card"><h2>Workspace preferences</h2>
+      {form([['report_due','Daily report deadline (IST)','time',170],['focus_minutes','Focus timer (minutes)'],['priority_limit','Daily priority limit']])}
+      {savedRule&&<p role="status">Settings saved</p>}
+      <h2 style={{marginTop:20}}>Work from home</h2>
+      <p className="mute">{meta.users.filter(u=>u.remote).map(u=>u.name).join(', ')||'No remote employees'} · Manage individual access under Employees.</p>
+      <label className="row"><input type="checkbox" checked={st.remote_selfie==='1'} onChange={e=>saveSt({remote_selfie:e.target.checked})()}/>Require a selfie at remote check-in</label>
+      <label className="row"><input type="checkbox" checked={st.remote_gps==='1'} onChange={e=>saveSt({remote_gps:e.target.checked})()}/>Record GPS at remote check-in and check-out</label>
+      <h2 style={{marginTop:20}}>Office check-in rules</h2>
       <label className="row" style={{ marginBottom: 14 }}><input type="checkbox" style={{ minHeight: 0 }} checked={st.strict_checkin === '1'} onChange={e => saveSt({ strict_checkin: e.target.checked })()} />
         <span><b>Selfie required</b><span className="mute"> — Employees take a photo at check-in. The system records location and checks office attendance against the configured radius.</span></span></label>
       <h2 style={{ marginTop: 18 }}>Office location</h2>
-      <p className="mute" style={{ marginTop: 0 }}>Every check-in and check-out saves the phone's exact GPS position (any internet, mobile data is fine). If you set the office position, check-in is allowed only within the radius. Leave latitude empty to allow check-in from anywhere (location is still recorded).</p>
+      <p className="mute" style={{ marginTop: 0 }}>For office employees, each check-in and check-out saves the phone's exact GPS position (any internet, mobile data is fine). If you set the office position, check-in is allowed only within the radius. Leave latitude empty to allow check-in from anywhere (location is still recorded).</p>
       {form([['office_lat', 'Office latitude', 'text', 140], ['office_lng', 'Office longitude', 'text', 140], ['office_radius', 'Radius (metres)']],
         <><button type="button" className="b ghost" style={{ alignSelf: 'flex-end' }} onClick={here}>Use my location now</button>
           {st.office_lat && <a className="b ghost" style={{ alignSelf: 'flex-end' }} href={`https://www.google.com/maps?q=${st.office_lat},${st.office_lng}`} target="_blank" rel="noreferrer">See on map</a>}
@@ -625,9 +701,17 @@ function Setup({ me, meta, dname, refreshMeta }: ViewProps) {
       <input aria-label="New department" placeholder="New department" value={dn} onChange={e => setDn(e.target.value)} />
       <button className="b" onClick={go('departments', { name: dn }, setDErr, () => setDn(''))}>Add</button></div>
       <div className="chips">{meta.departments.map(d => <span className="chip" key={d.id}>{d.name}<button aria-label={`Delete department ${d.name}`} title="Delete department" onClick={() => del('department', d.id)}>×</button></span>)}{!meta.departments.length && <span className="mute">None yet — add one first</span>}</div><div className="err" role="alert">{dErr}</div></div>
-    <div className="card"><h2>Create account</h2><form className="fields" onSubmit={e => { e.preventDefault(); go('users', {...uf,hr:uf.role==='hr',role:uf.role==='hr'?'manager':uf.role}, setUErr, () => setUf({ ...uf, name: '', username: '', password: '', salary: '', phone: '' }))(); }}>
+    <div className="card"><h2>Create account</h2><form className="fields" onSubmit={async e=>{
+        e.preventDefault();setCreatedId('');setUErr('');
+        try{
+          const result=await api<{username:string}>('users',{...uf,hr:uf.role==='hr',role:uf.role==='hr'?'manager':uf.role});
+          setCreatedId(result.username);
+          setUf({...uf,name:'',username:'',password:'',salary:'',phone:''});
+          await refreshMeta();
+        }catch(error){setUErr(msgOf(error))}
+      }}>
       <label className="f">Full name<input required value={uf.name} onChange={e => setUf({ ...uf, name: e.target.value })} /></label>
-      <label className="f">Employee ID<input required={uf.role!=='worker'} autoComplete="off" placeholder={uf.role==='worker'?'Auto-generated if blank':'Used to sign in'} value={uf.username} onChange={e => setUf({ ...uf, username: e.target.value })} /></label>
+      <label className="f">Employee ID<input required={uf.role==='admin'} autoComplete="off" placeholder={uf.role==='admin'?'Used to sign in':idPrefix(uf.role)+'… (auto)'} value={uf.username} onChange={e => setUf({ ...uf, username: e.target.value })} /></label>
       <label className="f">Password<input required type="password" minLength={6} autoComplete="new-password" placeholder="6 or more characters" value={uf.password} onChange={e => setUf({ ...uf, password: e.target.value })} /></label>
       <label className="f">Role<select value={uf.role} onChange={e => setUf({ ...uf, role: e.target.value })}><option value="worker">Employee</option><option value="manager">Manager</option><option value="hr">HR &amp; Finance</option><option value="admin">Administrator</option></select></label>
       {uf.role !== 'admin' && <label className="f">Department<select required disabled={!meta.departments.length} value={uf.dept_id} onChange={e => setUf({ ...uf, dept_id: e.target.value })}>
@@ -637,6 +721,7 @@ function Setup({ me, meta, dname, refreshMeta }: ViewProps) {
       <label className="f">WhatsApp number<input type="tel" placeholder="919876543210" value={uf.phone} onChange={e => setUf({ ...uf, phone: e.target.value })} /></label>
       <button className="b" disabled={uf.role !== 'admin' && !meta.departments.length}>Create account</button></form>
       {uf.role !== 'admin' && !meta.departments.length && <p className="note-warn">Add a department first (in the Departments box above). Every employee and manager belongs to one.</p>}
+      {createdId&&<p role="status">Account created · Sign-in ID <strong>{createdId}</strong></p>}
       <div className="err" role="alert">{uErr}</div></div>
     <div className="card"><h2>Employees</h2><table><thead><tr><th>Name</th><th>Role</th><th>Department</th><th>Monthly salary</th><th>Shift</th><th>WhatsApp</th><th>Joined</th><th></th><th></th></tr></thead><tbody>
       {meta.users.map(u => <UserRow key={u.id + ':' + u.salary + ':' + u.shift_id + ':' + u.phone} u={u} me={me} meta={meta} dname={dname} onSaved={refreshMeta} />)}</tbody></table></div>
@@ -731,14 +816,16 @@ type Plan = { departments:number[];instructions:string|null;task_done:number;tas
 function Employees({me,meta,dname,refreshMeta}:ViewProps) {
   const del=useContext(Del);
   const [message,setMessage] = useState('');
+  const [access,setAccess]=useState('worker');
   const [search,setSearch] = useState('');
   async function enroll(e:FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const form=e.currentTarget;
     try {
-      const result=await api<{username:string}>('users',{...Object.fromEntries(new FormData(form)),role:'worker'});
+      const result=await api<{username:string}>('users',{...Object.fromEntries(new FormData(form)),role:access==='hr'?'manager':access,hr:access==='hr'});
       form.reset();
-      setMessage('Employee account created. Employee ID '+result.username);
+      setMessage('Account created · Sign-in ID '+result.username);
+      setAccess('worker');
       await refreshMeta();
     } catch(error){setMessage(msgOf(error))}
   }
@@ -747,11 +834,15 @@ function Employees({me,meta,dname,refreshMeta}:ViewProps) {
       <p>HR &amp; Finance managers can manage employee onboarding, attendance, leave requests and Accounts &amp; GST. Marketing employees manage the content calendar. Tech employees see their projects and deadlines.</p>
       <span className="mute">Use the HR &amp; Finance access checkbox beside a manager to grant or revoke access.</span></div>}
     <div className="card"><h2>Add an employee</h2>
+      <p className="mute">The sign-in ID will start with <strong>{idPrefix(access)}</strong> and appear here after creation.</p>
       <form className="fields" onSubmit={enroll}>
+        {me.role==='admin'&&<label className="f">Account role<select value={access} onChange={e=>setAccess(e.target.value)}>
+          <option value="worker">Employee</option><option value="manager">Manager</option><option value="hr">HR &amp; Finance</option>
+        </select></label>}
         <label className="f">Full name<input name="name" required /></label>
         <label className="f">Department<select required name="dept_id">{meta.departments.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}</select></label>
         <label className="f">Initial password<input type="password" autoComplete="new-password" name="password" minLength={6} required /></label>
-        <button className="b">Generate employee ID</button>
+        <button className="b">Create account &amp; generate ID</button>
       </form>
       {!meta.departments.length && <p>Create a department in Setup first.</p>}
       <p role="status">{message}</p>

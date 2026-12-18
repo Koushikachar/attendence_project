@@ -83,7 +83,7 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
  const reports=entries.filter(r=>r.kind==='Daily report'&&r.day===day);
  const saving=()=>{confirmAction('Changes saved');open(null);warn('');void refresh();void reloadPlans();window.dispatchEvent(new Event('work-update'))};
  const add=(kind:string,date=day)=>{
-   if(kind==='Priority'&&list.filter(r=>r.kind===kind&&r.day===date).length>=3){warn('You already have three priorities for this date. Edit one to change your focus.');return}
+   if(kind==='Priority'&&list.filter(r=>r.kind===kind&&r.day===date).length>=me.config.priorityLimit){warn('Daily priority limit reached ('+me.config.priorityLimit+')');return}
    open(blank(kind,date,{business,vertical}))
  };
  async function update(e:Entry,next:string){
@@ -245,8 +245,8 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
     const monday=new Date(day+'T12:00:00');monday.setDate(monday.getDate()-(monday.getDay()+6)%7);
     const week=monday.toLocaleDateString('sv-SE'),focus=list.find(r=>r.kind==='Focus'&&r.day===week);
     return <>{dateTools}<div className="deskTriple"><section className="panel"><span>Completion</span><h1>{avg}%</h1><progress value={avg} max="100"/></section>
-     <section className="panel"><span>Weekly focus</span><h2>{focus?.title||'Set a weekly goal'}</h2><button className="deskLink" onClick={()=>open(focus||blank('Focus',week))}>Edit focus</button></section><Timer/></div>
-     <div className="deskSplit">{panel('Daily schedule',['Schedule'],true)}<div>{panel('Top three priorities',['Priority'],true)}{panel('Daily reflection',['Review'],true)}</div></div></>
+     <section className="panel"><span>Weekly focus</span><h2>{focus?.title||'Set a weekly goal'}</h2><button className="deskLink" onClick={()=>open(focus||blank('Focus',week))}>Edit focus</button></section><Timer key={me.config.focusMinutes} minutes={me.config.focusMinutes}/></div>
+     <div className="deskSplit">{panel('Daily schedule',['Schedule'],true)}<div>{panel('Daily priorities',['Priority'],true)}{panel('Daily reflection',['Review'],true)}</div></div></>
    }
    case 'My workspace':return <>{dateTools}<div className="deskSplit">{panel('My tasks',['Personal task'],true)}{panel('My objectives',['Objective'])}{panel('Notes',['Note'])}{panel('Schedule',['Schedule'],true)}{panel('Ideas & decisions',['Idea','Decision'])}{panel('Today’s priorities',['Priority'],true)}</div></>;
    case 'Inbox':return <><div className="panel deskHeading"><b>{pending.length} task reviews · {approvals.length+absences.length} requests · {reports.length} reports on {dateLabel(day)}</b>{quick('Approvals','Review')}</div><Reports me={me} meta={meta}/></>;

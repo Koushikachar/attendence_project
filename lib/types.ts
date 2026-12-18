@@ -11,7 +11,7 @@ export interface Shift { id: number; name: string; start_time: string; end_time:
 export interface SessionUser { department?:string; hr: boolean; remote: boolean; id: number; name: string; username: string; role: Role; dept_id: number | null }
 /** Check-in and check-out windows, "HH:MM". */
 export interface Times { in_from: string; in_to: string; out_from: string; out_to: string }
-export interface Me extends SessionUser { finance:boolean; marketing:boolean; technology:boolean; config: Times & { strict: boolean; gps: boolean } }
+export interface Me extends SessionUser { finance:boolean; marketing:boolean; technology:boolean; config: Times & { reportDue:string;focusMinutes:number;priorityLimit:number;locationRequired:boolean;strict: boolean; gps: boolean } }
 export interface UserInfo extends SessionUser { salary: number; shift_id: number | null; phone: string | null }
 export interface Meta { departments: Department[]; shifts: Shift[]; users: UserInfo[] }
 

@@ -25,6 +25,13 @@ async function call(path,body,status=200){
  return result;
 }
 await call('login',{username:'admin',password:'sample123'});
+await call('settings',{focus_minutes:0},400);
+await call('settings',{report_due:'25:99'},400);
+await call('settings',{focus_minutes:40,priority_limit:5,report_due:'18:15',remote_selfie:true});
+const preferences=(await call('me')).config;
+assert.equal(preferences.focusMinutes,40);
+assert.equal(preferences.priorityLimit,5);
+assert.equal(preferences.reportDue,'18:15');
 await call('departments',{name:'Design'});
 await call('departments',{name:'Marketing'});
 await call('users',{name:'HR',username:'human',role:'manager',hr:true,dept_id:1,password:'sample123'});
@@ -42,7 +49,7 @@ const worker={name:'Worker',role:'worker',dept_id:1,password:'sample123'};
 await call('users',{...worker,dept_id:2,salary:500},403);
 await call('users',{...worker,role:'admin'},403);
 const {username}=await call('users',worker);
-assert.match(username,/^EMP-/);
+assert.match(username,/^D2H-[A-F0-9]{8}$/);
 await call('users/mode',{id:3,remote:true});
 await call('plans/status',{id:1,finished:true},403);
 await call('plans',{kind:'project',title:'Website',due:'2026-12-21'});
@@ -200,5 +207,40 @@ if(generated){
  assert.equal(generated.project_id,phase.id);
  assert.equal(generated.instructions,'Attach results');
 }
+await call('settings',{remote_gps:false,remote_selfie:true,strict_checkin:true});
+await call('login',{username,password:'sample123'});
+await call('settings',{remote_selfie:false},403);
+assert.equal((await call('me')).config.locationRequired,false);
+assert.equal((await call('me')).config.strict,true);
+await db.query('DELETE FROM attendance WHERE user_id=3');
+assert.match((await call('checkin',{},400)).error,/selfie/);
+await call('checkin',{selfie:'data:image/jpeg;base64,/9j/2Q=='});
+await call('checkout',{});
+const remoteDay=(await call('today'))[0];
+assert.ok(remoteDay.check_in&&remoteDay.check_out&&remoteDay.selfie);
+assert.equal(remoteDay.in_loc,null);
+assert.equal(remoteDay.out_loc,null);
+await call('login',{username:developer.username,password:'sample123'});
+assert.equal((await call('me')).config.locationRequired,true);
+assert.match((await call('checkin',{remote:true},400)).error,/Location/);
+assert.match((await call('checkin',{remote:true,lat:17,lng:78},400)).error,/from the office/);
+await call('login',{username:'admin',password:'sample123'});
+const mgr=await call('users',{...worker,name:'Manager',role:'manager'});
+const financeId=await call('users',{...worker,name:'People lead',role:'manager',hr:true});
+assert.match(mgr.username,/^D2H-MGR-[A-F0-9]{8}$/);
+assert.match(financeId.username,/^D2H-HR-[A-F0-9]{8}$/);
+await db.query("INSERT INTO users(name,username,role,dept_id,pass,created) VALUES('Previous','EMP-1234ABCD','worker',1,$1,'2026-12-18')",[hash('sample123')]);
+await db.exec(schema);
+await db.exec(schema);
+await call('users',{...worker,username:'D2H-1234ABCD'},400);
+for(const id of ['EMP-1234ABCD','D2H-1234ABCD']){
+ await call('login',{username:id,password:'sample123'});
+ assert.equal((await call('me')).username,'D2H-1234ABCD');
+}
+await call('login',{username:mgr.username,password:'sample123'});
+assert.equal((await call('me')).hr,false);
+await call('login',{username:financeId.username,password:'sample123'});
+assert.equal((await call('me')).hr,true);
+await call('users',{...worker,role:'manager'},403);
 await db.close();
 console.log('Workspace integration passed');

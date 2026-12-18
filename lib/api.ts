@@ -43,7 +43,7 @@ const getSid = (req: Request) => /(?:^|; )sid=([a-f0-9]+)/.exec(req.headers.get(
 async function getUser(req: Request): Promise<SessionUser | null> {
   const t = getSid(req);
   if (!t) return null;
-  const row = await one<SessionUser & { seen: number }>('SELECT u.id,u.name,u.username,u.role,u.dept_id,u.hr,u.remote,d.name AS department,s.seen FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN departments d ON d.id=u.dept_id WHERE s.token=? AND s.exp>?', t, Date.now());
+  const row = await one<SessionUser & { seen: number }>('SELECT u.id,u.name,coalesce(u.d2h_id,u.username) AS username,u.role,u.dept_id,u.hr,u.remote,d.name AS department,s.seen FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN departments d ON d.id=u.dept_id WHERE s.token=? AND s.exp>?', t, Date.now());
   if (!row) return null;
   const { seen, ...u } = row;
   if (Date.now() - seen > 30e3) await run('UPDATE sessions SET seen=? WHERE token=?', Date.now(), t); // heartbeat = online (online window is 2 min)
@@ -92,7 +92,10 @@ const otPay = async (salary: number, working: number, hours: number) => Math.rou
 
 // distance in metres between two lat/lng points
 const metres = (a: number, b: number, c: number, d: number) => { const R = 6371000, r = (x: number) => x * Math.PI / 180, h = Math.sin(r(c - a) / 2) ** 2 + Math.cos(r(a)) * Math.cos(r(c)) * Math.sin(r(d - b) / 2) ** 2; return 2 * R * Math.asin(Math.sqrt(h)); };
-// Exact GPS position sent by the phone. Required for check-in and check-out; mobile data is fine.
+// Enforce attendance rules using the authenticated account, never a submitted mode.
+const locationRequired=async(u:SessionUser)=>!u.remote||(await setting('remote_gps'))!=='0';
+const selfieRequired=async(u:SessionUser)=>u.remote?(await setting('remote_selfie'))!=='0':(await setting('strict_checkin'))==='1';
+const attendancePosition=async(u:SessionUser,b:Body)=>await locationRequired(u)?position(b):{lat:null,lng:null,acc:null};
 function position(b: Body): Gps {
   const lat = +b.lat, lng = +b.lng, acc = +b.acc;
   need(b.lat != null && b.lng != null && Math.abs(lat) <= 90 && Math.abs(lng) <= 180 && Number.isFinite(lat) && Number.isFinite(lng), 'Location is required. Allow location for this site and turn on GPS, then try again.');
@@ -205,7 +208,8 @@ const myWindows = async (u: SessionUser): Promise<Times> => { const r = await ru
 
 const NUM_KEYS = ['pf_pct', 'esi_pct', 'tds_pct', 'prof_tax', 'leave_allowance', 'ot_mult', 'std_hours', 'office_radius'];
 const TIME_KEYS = ['in_from', 'in_to', 'out_from', 'out_to'] as const;
-const SETTING_KEYS = ['strict_checkin', ...TIME_KEYS, 'office_lat', 'office_lng', ...NUM_KEYS];
+const plannerDefaults:Record<string,string>={report_due:'17:30',focus_minutes:'25',priority_limit:'3',remote_gps:'1',remote_selfie:'1'};
+const SETTING_KEYS = [...Object.keys(plannerDefaults),'strict_checkin', ...TIME_KEYS, 'office_lat', 'office_lng', ...NUM_KEYS];
 
 async function taskParent(q:Query,u:SessionUser,b:Body){
   need(+b.goal_id>0,'Choose a goal for this task');
@@ -236,10 +240,11 @@ async function recipients(q:Query,u:SessionUser,b:Body,required=false) {
 const alertMember=(q:Query,id:number,text:string)=>q('INSERT INTO notifications(user_id,text) VALUES(?,?)',id,text);
 const routes: Record<string, Handler> = {
   'POST /api/login': async (req, res, u, b) => {
-    // Count failures per username: an address header can be faked, a username can't be dodged.
-    const key = String(b.username || '').toLowerCase(), f = fails.get(key);
+    const login=String(b.username||'').trim();
+    const row=await one('SELECT * FROM users WHERE username=? OR d2h_id=?',login,login);
+    // Both IDs share one sign-in attempt limit.
+    const key=(row?.username??login).toLowerCase(), f=fails.get(key);
     if (f && f.n >= 5 && f.until > Date.now()) throw new HttpError(429, 'too many attempts, wait 5 min');
-    const row = await one('SELECT * FROM users WHERE username=?', String(b.username || ''));
     if (!row || !verify(String(b.password || ''), row.pass)) {
       fails.set(key, { n: (f?.n || 0) + 1, until: Date.now() + 5 * 60e3 });
       throw new HttpError(401, 'Incorrect employee ID or password.');
@@ -257,7 +262,7 @@ const routes: Record<string, Handler> = {
     res.cookie = 'sid=; Max-Age=0; Path=/';
     return { ok: true };
   },
-  'GET /api/me': async (req, res, u): Promise<Me> => ({ ...u, finance:finance(u),marketing:marketing(u),technology:/^(tech|technology|engineering|it)$/i.test(u.department?.trim()||""),config: { ...(await myWindows(u)), strict: (await setting('strict_checkin')) === '1', gps: !!(await setting('office_lat')) } }),
+  'GET /api/me': async (req, res, u): Promise<Me> => ({ ...u, finance:finance(u),marketing:marketing(u),technology:/^(tech|technology|engineering|it)$/i.test(u.department?.trim()||""),config: { ...(await myWindows(u)), reportDue:await setting('report_due')||plannerDefaults.report_due,focusMinutes:Number(await setting('focus_minutes')||plannerDefaults.focus_minutes),priorityLimit:Number(await setting('priority_limit')||plannerDefaults.priority_limit),locationRequired:await locationRequired(u),strict:await selfieRequired(u),gps:!u.remote&&!!(await setting('office_lat'))&&!!(await setting('office_lng')) } }),
 
   'POST /api/checkin': async (req, res, u, b) => {
     allow(u.role !== 'admin');
@@ -272,16 +277,16 @@ const routes: Record<string, Handler> = {
       need(m && m[1].length < 180000, 'selfie must be a small JPEG');
       selfie = Buffer.from(m[1], 'base64');
     }
-    const pos = position(b);
-    if (!u.remote) await officeCheck(pos);
-    if ((await setting('strict_checkin')) === '1') need(selfie, 'Take a selfie first.');
+    const pos = await attendancePosition(u,b);
+    if (!u.remote && pos.lat!==null) await officeCheck(pos);
+    if (await selfieRequired(u)) need(selfie, 'Take a selfie first.');
     await run(upsertAtt, u.id, d, hm(now), selfie);
     await run('UPDATE attendance SET in_lat=?, in_lng=?, in_acc=? WHERE user_id=? AND date=?', pos.lat, pos.lng, pos.acc, u.id, d);
     return { ok: true };
   },
   'POST /api/checkout': async (req, res, u, b) => {
     allow(u.role !== 'admin');
-    const pos = position(b);
+    const pos = await attendancePosition(u,b);
     const now = new Date(), d = workDate(now, await ruleFor(u.id));
     const r = await one<AttendanceRow>('SELECT * FROM attendance WHERE user_id=? AND date=?', u.id, d);
     need(r?.check_in, 'Check in first.');
@@ -400,7 +405,7 @@ const routes: Record<string, Handler> = {
   'GET /api/meta': async (req, res, u): Promise<Omit<Meta, 'users'> & { users: (Omit<UserInfo, 'salary'> & { salary?: number })[] }> => ({
     departments: await all('SELECT * FROM departments ORDER BY name'),
     shifts: await all('SELECT * FROM shifts ORDER BY start_time'),
-    users: u.role === 'worker' ? [] : (await all<UserInfo>('SELECT id,name,username,role,dept_id,hr,remote,salary,shift_id,phone FROM users ORDER BY name'))
+    users: u.role === 'worker' ? [] : (await all<UserInfo>('SELECT id,name,coalesce(d2h_id,username) AS username,role,dept_id,hr,remote,salary,shift_id,phone FROM users ORDER BY name'))
       .filter(x => u.role === 'admin' || (u.hr && x.role!=='admin') || x.dept_id === u.dept_id).map(x => u.role === 'admin' ? x : { ...x, salary: undefined }),
   }),
   'POST /api/departments': async (req, res, u, b) => {
@@ -411,7 +416,13 @@ const routes: Record<string, Handler> = {
   },
   'POST /api/users': async (req, res, u, b) => {
     allow(u.role === 'admin' || (u.hr && b.role === 'worker' && !+b.salary));
-    if (b.role === 'worker' && !b.username) b.username = 'EMP-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+    b.username=String(b.username||'').trim();
+    if (!b.username && (b.role==='worker'||b.role==='manager')){
+      const prefix=b.role==='worker'?'D2H-':b.hr===true?'D2H-HR-':'D2H-MGR-';
+      b.username=prefix+crypto.randomBytes(4).toString('hex').toUpperCase();
+    }
+    need(!/^EMP-/i.test(b.username),'Use D2H- instead of EMP- or leave the ID blank to generate one.');
+    need(!await one('SELECT id FROM users WHERE lower(d2h_id)=lower(?) OR lower(username)=lower(?)',b.username,b.username),'This employee ID is already in use.');
     need(String(b.name || '').trim() && /^[\w.-]{3,30}$/.test(b.username || ''), 'Enter a name and an employee ID of 3 to 30 characters.');
     need(String(b.password || '').length >= 6, 'password min 6 chars');
     need(['admin', 'manager', 'worker'].includes(b.role), 'bad role');
@@ -483,7 +494,7 @@ const routes: Record<string, Handler> = {
     allow(u.role === 'admin');
     const data: Record<string, unknown> = { exported: new Date().toISOString() };
     for (const t of ['departments', 'shifts', 'goals', 'recurring', 'leaves', 'adjustments', 'notices', 'plans', 'ledger','workspace']) data[t] = await all(`SELECT * FROM ${t} ORDER BY id`);
-    data.users = await all('SELECT id,name,username,role,dept_id,hr,remote,salary,shift_id,phone,created FROM users ORDER BY id');
+    data.users = await all('SELECT id,name,coalesce(d2h_id,username) AS username,role,dept_id,hr,remote,salary,shift_id,phone,created FROM users ORDER BY id');
     data.attendance = await all('SELECT user_id,date,check_in,check_out,leave,manual,early_reason,early_status,in_lat,in_lng,in_acc,out_lat,out_lng,out_acc FROM attendance ORDER BY date,user_id');
     data.tasks = await all('SELECT id,batch,dept_id,goal_id,project_id,business_id,vertical_id,title,assignee_id,priority,due,status,note,instructions,updated FROM tasks ORDER BY id');
     data.settings = await all("SELECT key,value FROM settings WHERE key!='office_secret'");
@@ -492,17 +503,19 @@ const routes: Record<string, Handler> = {
   'GET /api/settings': async (req, res, u) => {
     allow(u.role === 'admin');
     const out: Record<string, string> = {};
-    for (const k of SETTING_KEYS) out[k] = await setting(k);
+    for (const k of SETTING_KEYS) out[k] = await setting(k)??plannerDefaults[k];
     return out;
   },
   'POST /api/settings': async (req, res, u, b) => {
     allow(u.role === 'admin');
     for (const k of NUM_KEYS) if (b[k] !== undefined) need(+b[k] >= 0 && +b[k] < 1e6, `bad ${k}`);
-    for (const k of TIME_KEYS) if (b[k] !== undefined) need(/^\d\d:\d\d$/.test(b[k]), 'times must look like 09:00');
+    for (const k of [...TIME_KEYS,'report_due']) if (b[k] !== undefined) need(/^([01]\d|2[0-3]):[0-5]\d$/.test(b[k]), 'Use a valid time');
+    for(const key of ['priority_limit','focus_minutes'])if(b[key]!==undefined)need(Number.isInteger(+b[key])&&+b[key]>=1&&+b[key]<=1440,'Enter a whole number from 1 to 1440');
+    for(const key of ['remote_gps','remote_selfie'])if(b[key]!==undefined)need(typeof b[key]==='boolean','Choose an attendance rule');
     for (const k of SETTING_KEYS) {
       if (b[k] === undefined) continue;
-      const v = k === 'strict_checkin' ? (b[k] ? '1' : '0') : NUM_KEYS.includes(k) ? String(+b[k]) : String(b[k]).trim();
-      await run('UPDATE settings SET value=? WHERE key=?', v, k);
+      const v = ['strict_checkin','remote_selfie','remote_gps'].includes(k) ? (b[k] ? '1' : '0') : NUM_KEYS.includes(k) ? String(+b[k]) : String(b[k]).trim();
+      await run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', k, v);
     }
     clearSettingsCache();
     return { ok: true };
@@ -686,7 +699,8 @@ const routes: Record<string, Handler> = {
     }
     if(kind==='Priority'){
       const n=await one("SELECT count(*)::int AS count FROM workspace WHERE owner=? AND kind='Priority' AND day=? AND id<>?",owner,day,+id||0);
-      need(n.count<3,'Choose up to three priorities per day');
+      const limit=Number(await setting('priority_limit')||plannerDefaults.priority_limit);
+      need(n.count<limit,'Daily priority limit reached ('+limit+')');
     }
     const status=String(b.status||'Active').slice(0,40);
     try{

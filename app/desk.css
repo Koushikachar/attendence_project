@@ -215,3 +215,34 @@
 .projectCompletion{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:12px 0;font-size:13px}
 .projectCompletion progress{accent-color:var(--brand);height:10px;max-width:100%}
 @media(max-width:600px){.plan:has(.projectCompletion){align-items:stretch;flex-direction:column}.projectFields .deskActions{bottom:-20px}}
+
+/* Employee dashboard */
+.employeeHome{--teal:#087669;overflow-wrap:anywhere}
+.employeeWelcome{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:16px;background:linear-gradient(115deg,#102d38,#15514f);border-radius:20px;color:#fff;padding:clamp(18px,3vw,32px)}
+.employeeWelcome h2{color:white;margin:6px 0;font-size:clamp(23px,3vw,32px);letter-spacing:-.04em}
+.employeeWelcome small{font-size:14px;color:#a5ebd8}
+.employeeWelcome .b{background:#a3f0da;color:#103638;box-shadow:none}
+.employeeStats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:18px 0}
+.employeeStats button{font:inherit;text-align:left;border-radius:16px;border:1px solid var(--line);background:var(--surface);padding:18px;color:var(--ink);cursor:pointer}
+.employeeStats button[aria-pressed=true]{background:#edfaf6;border-color:var(--teal);box-shadow:inset 0 -3px var(--teal)}
+.employeeStats button:hover{border-color:var(--teal)}
+.employeeStats span{display:flex;align-items:center;gap:8px;font-weight:600}
+.employeeStats .ico{color:var(--teal)}
+.employeeStats strong{display:block;font-size:32px;letter-spacing:-.04em}
+.employeeStats small{color:var(--mute)}
+.employeeList article{padding:16px 0;border-top:1px solid var(--line);margin-top:12px}
+.employeeList article h3{margin:6px auto 4px 0;font-size:18px}
+.employeeList .row button:last-child:not([aria-pressed]){margin-left:auto}
+.employeeList .b[aria-pressed=true]{background:var(--teal);box-shadow:none}
+.employeeList .b[aria-pressed=false]{background:var(--soft);color:var(--ink);box-shadow:none}
+.employeeList .lateText{color:var(--bad)}
+.employeeList .gh{flex-wrap:wrap}
+@media(max-width:600px){
+ .employeeStats{gap:6px;margin:12px 0}
+ .employeeStats button{padding:12px 6px;font-size:13px;text-align:center}
+ .employeeStats span{flex-direction:column;gap:4px}
+ .employeeStats strong{font-size:24px}
+ .employeeStats small{display:none}
+ .employeeWelcome .b{width:100%}
+ .employeeList .row button:last-child:not([aria-pressed]){margin-left:0}
+}

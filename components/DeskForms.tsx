@@ -90,7 +90,7 @@ export function Reports({me,meta}:{me:Me;meta:Meta}){
  const waiting=meta.users.filter(u=>u.role!=='admin'&&!reports.some(r=>r.owner===u.id));
  return <div className="desk">
   <section className="panel"><div className="deskHeading"><DaySelect day={day} select={select}/>{(admin||!reports.length)&&<button className="b" onClick={()=>open(blank('Daily report',day))}>+ Report</button>}</div>
-    <h2>Daily reports · due by 5:30 pm IST</h2>
+    <h2>Daily reports · due by {me.config.reportDue} IST</h2>
     {reports.map(r=><article key={r.id} className="deskRow"><div><strong>{r.author} · {r.title}</strong>{['achieved','challenges','tomorrow'].map(k=>r.fields[k]&&<p key={k}>{k} · {r.fields[k]}</p>)}</div><button className="b ghost sm" onClick={()=>open(r)}>Edit</button></article>)}
     {error||(!reports.length&&<p className="mute">No reports submitted for this date.</p>)}
   </section>
