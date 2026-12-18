@@ -1,4 +1,5 @@
 'use client';
+import {Resources} from './Resources';
 import {Companies,Profiles} from './Portfolio';
 import {useState,useEffect} from 'react';
 import type {ReactNode} from 'react';
@@ -179,9 +180,9 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
       </div>
       {active&&<button className="b ghost sm" onClick={()=>setAssign({project:String(g.project_id),goal:String(g.id)})}>+ Task</button>}
     </div>
-    {g.instructions&&<div className="assignmentNote">{g.instructions}</div>}
+    {g.instructions&&<div className="assignmentNote">{g.instructions}</div>}<Resources kind="goal" item={g}/>
     {children.length>0&&<details><summary>Tasks ({children.length})</summary>
-     {children.map(t=><div key={t.id} className="deskRow"><div className="grow">{t.title}<small>{t.assignee} · {t.status.replace('_',' ')}</small>{t.instructions&&<div className="assignmentNote">{t.instructions}</div>}</div></div>)}
+     {children.map(t=><div key={t.id} className="deskRow"><div className="grow">{t.title}<small>{t.assignee} · {t.status.replace('_',' ')}</small>{t.instructions&&<div className="assignmentNote">{t.instructions}</div>}<Resources kind="task" item={t}/></div></div>)}
     </details>}
    </div>
  }
@@ -217,7 +218,7 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
   return <section className="panel"><div className="deskHeading"><h2>{roadmap?'Projects · '+current.length:'Tasks · '+rows.length}</h2>
    <button className="b" onClick={()=>roadmap?add('Project'):setAssign({business,vertical,project})}>{roadmap?'+ Project':'+ Task'}</button></div>{controls}
    {layout==='List'?roadmap?current.length?current.sort(compare).map(projectRow):<p>No matching projects.</p>:table(rows.sort(compare),refreshProgress):
-    <div className="board">{options.filter(s=>!status||status===s).map(s=><section key={s}><h3>{s==='not_done'?'Changes requested':s}</h3>{roadmap?current.filter(p=>toProject(p).status===s).sort(compare).map(projectRow):rows.filter(t=>t.status===s).sort(compare).map(t=><article key={t.id}><strong>{t.title}</strong>{t.instructions&&<div className="assignmentNote">{t.instructions}</div>}<small>{t.assignee} · {t.due||'No deadline'}</small>{t.status==='submitted'&&quick('Approvals','Review')}</article>)}</section>)}</div>}
+    <div className="board">{options.filter(s=>!status||status===s).map(s=><section key={s}><h3>{s==='not_done'?'Changes requested':s}</h3>{roadmap?current.filter(p=>toProject(p).status===s).sort(compare).map(projectRow):rows.filter(t=>t.status===s).sort(compare).map(t=><article key={t.id}><strong>{t.title}</strong>{t.instructions&&<div className="assignmentNote">{t.instructions}</div>}<Resources kind="task" item={t}/><small>{t.assignee} · {t.due||'No deadline'}</small>{t.status==='submitted'&&quick('Approvals','Review')}</article>)}</section>)}</div>}
   </section>
  }
  function calendar(){

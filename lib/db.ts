@@ -78,6 +78,14 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS instructions TEXT NOT NULL DEFAULT ''
 ALTER TABLE recurring ADD COLUMN IF NOT EXISTS goal_id INTEGER REFERENCES goals(id),
   ADD COLUMN IF NOT EXISTS instructions TEXT NOT NULL DEFAULT '';
 ALTER TABLE goals ADD COLUMN IF NOT EXISTS instructions TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS assignment_resources(
+ id SERIAL PRIMARY KEY, task_id INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+ goal_id INTEGER REFERENCES goals(id) ON DELETE CASCADE,
+ group_key TEXT NOT NULL, name TEXT NOT NULL, url TEXT, mime TEXT, payload TEXT, size INTEGER NOT NULL,
+ CHECK ((task_id IS NULL) <> (goal_id IS NULL)));
+CREATE INDEX IF NOT EXISTS resource_task_idx ON assignment_resources(task_id);
+CREATE INDEX IF NOT EXISTS resource_goal_idx ON assignment_resources(goal_id);
+CREATE INDEX IF NOT EXISTS resource_group_idx ON assignment_resources(group_key);
 CREATE INDEX IF NOT EXISTS tasks_batch_idx ON tasks(batch);
 ALTER TABLE attendance ADD COLUMN IF NOT EXISTS manual TEXT;
 DO $$ BEGIN

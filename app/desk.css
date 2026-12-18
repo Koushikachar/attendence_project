@@ -246,3 +246,19 @@
  .employeeWelcome .b{width:100%}
  .employeeList .row button:last-child:not([aria-pressed]){margin-left:0}
 }
+
+.resourcePicker{padding:14px;border:1px solid var(--line);border-radius:12px;display:grid;gap:10px;background:var(--soft);min-width:0;margin:4px 0;grid-template-columns:minmax(0,1fr)}
+.resourcePicker legend{font-size:14px;font-weight:600;padding:0 5px}
+.resourcePicker input[hidden]{display:none}
+.resourcePicker small{font-size:12px;line-height:1.5;color:var(--mute)}
+.resourceList{margin:6px 0;min-width:0;text-align:left;max-width:100%;font-size:14px;font-weight:400}
+.resourceList form{width:min(390px,100%);min-width:0}
+.resourceField{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap;overflow-wrap:anywhere}
+.resourceField input[type=url]{font:inherit;padding:10px;flex:1;min-width:80px;width:100%}
+.resourceField a{color:var(--brand);text-decoration:underline;text-underline-offset:3px}
+.resourceField img{display:block;width:58px;height:48px;border-radius:8px;object-fit:cover;margin:4px 0}
+.resourceField button,.addResources{font:inherit;border:0;background:transparent;color:var(--brand);padding:6px 0;cursor:pointer}
+.resourceField button{font-size:20px;width:32px;color:var(--bad);margin-left:auto}
+.resourceList .resourceField{padding:5px 0;border-bottom:1px solid var(--line)}
+.resourceField button:hover,.addResources:hover{text-decoration:underline}
+@media(max-width:600px){.resourcePicker{padding:10px}.resourceList{width:100%}}

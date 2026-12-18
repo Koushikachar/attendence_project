@@ -1,4 +1,5 @@
 'use client';
+import {ResourcePicker,emptyDraft,prepareResources} from './Resources';
 import {useState,useRef,useEffect} from 'react';
 import type {FormEvent,ReactNode} from 'react';
 import type {Goal,Me,Meta} from '../lib/types';
@@ -101,6 +102,7 @@ export function Reports({me,meta}:{me:Me;meta:Meta}){
 
 export function Assignment({meta,goals,close,saved,records,projects,initial}:{meta:Meta;goals:Goal[];records:Entry[];projects:Project[];initial:Fields;close:()=>void;saved:(goal:boolean)=>void}){
  const [error,warn]=useState(''),[busy,setBusy]=useState(false);
+ const [draft,change]=useState(emptyDraft);
  const available=projects.filter(p=>p.kind==='project'&&!p.finished&&(!initial.business||p.details?.business===initial.business)&&(!initial.vertical||p.details?.vertical===initial.vertical)&&(!initial.project||p.id===+initial.project));
  const eligible=goals.filter(g=>available.some(p=>p.id===g.project_id)&&(!initial.goal||g.id===+initial.goal));
  const creating=initial.mode==='goal'||!eligible.length;
@@ -116,7 +118,7 @@ export function Assignment({meta,goals,close,saved,records,projects,initial}:{me
    const data=new FormData(ev.currentTarget);
    setBusy(true);
    try{
-     await api(creating?'goals':'tasks',{...Object.fromEntries(data),[creating?'project_id':'goal_id']:parent.id,members:data.getAll('members').map(Number)});
+     await api(creating?'goals':'tasks',{...Object.fromEntries(data),resources:await prepareResources(draft),[creating?'project_id':'goal_id']:parent.id,members:data.getAll('members').map(Number)});
      saved(creating);
    }catch(e){warn(msgOf(e))}finally{setBusy(false)}
  }
@@ -139,8 +141,9 @@ export function Assignment({meta,goals,close,saved,records,projects,initial}:{me
      {meta.users.filter(u=>u.role!=='admin').map(u=><label key={u.id}><input type="checkbox" name="members" value={u.id}/>{u.name} · {records.find(p=>p.kind==="Team profile"&&p.fields.link===String(u.id))?.fields.job||meta.departments.find(d=>d.id===u.dept_id)?.name}</label>)}
     </fieldset>
     <label className="wide">Assignment notes (optional)<textarea name="instructions" rows={3} maxLength={3000} placeholder="Key details, links or instructions for the team"/></label>
+    <ResourcePicker value={draft} change={change}/>
     {error&&<div role="alert" className="err wide">{error}</div>}
-    <div className="deskActions wide"><button className="b ghost" type="button" onClick={close}>Cancel</button><button disabled={busy} className="b">{creating?'Save goal':'Assign task'}</button></div>
+    <div className="deskActions wide"><button className="b ghost" type="button" onClick={close}>Cancel</button><button disabled={busy} className="b">{busy?'Saving…':creating?'Save goal':'Assign task'}</button></div>
    </form>}
  </Modal>
 }

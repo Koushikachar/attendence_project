@@ -159,8 +159,8 @@ const KINDS: Record<ItemKind, Kind> = {
   invoice: { t:'ledger', label:r=>r.reference, can:finance },
   notification:{ t:'notifications', label:()=> 'notification', can:(u,r)=>r.user_id===u.id },
   leave:{ t:'leaves', label:r=>'leave '+r.from_date, can:u=>u.role==='admin' },
-  task: { t: 'tasks', label: r => `task "${r.title}"`, can: sameDept },
-  goal: { t: 'goals', label: r => `goal "${r.title}"`, can: sameDept, deps: [['tasks', 'goal_id', 'unlink'],['recurring','goal_id']] },
+  task: { t: 'tasks', label: r => `task "${r.title}"`, can: sameDept, deps:[['assignment_resources','task_id']] },
+  goal: { t: 'goals', label: r => `goal "${r.title}"`, can: sameDept, deps: [['assignment_resources','goal_id'],['tasks', 'goal_id', 'unlink'],['recurring','goal_id']] },
   recurring: { t: 'recurring', label: r => `repeating task "${r.title}"`, can: sameDept },
   notice: { t: 'notices', label: () => 'notice', can: (u,r) => u.role === 'admin'||u.id===r.created_by },
   shift: { t: 'shifts', label: r => `shift "${r.name}"`, can: u => u.role === 'admin', deps: [['users', 'shift_id', 'unlink']] },
@@ -238,6 +238,51 @@ async function recipients(q:Query,u:SessionUser,b:Body,required=false) {
   return people;
 }
 const alertMember=(q:Query,id:number,text:string)=>q('INSERT INTO notifications(user_id,text) VALUES(?,?)',id,text);
+type ResourceInput={name:string;url:string|null;mime:string|null;payload:string|null;size:number;key:string};
+function validateResources(b:Body):ResourceInput[]{
+  const items=b.resources??[];
+  need(Array.isArray(items)&&items.length<=8,'Add up to eight resources at a time');
+  let total=0;
+  return items.map((item:Body)=>{
+    need(item&&typeof item==='object','Invalid attachment');
+    const key=crypto.randomUUID();
+    const name=String(item.name||'').trim();
+    need(name.length<=150&&!/[\x00-\x1f\x7f\\/]/.test(name),'Use a shorter file name without slashes');
+    if(item.url){
+      need(typeof item.url==='string'&&item.url.length<=2048&&URL.canParse(item.url),'Enter a valid link');
+      const url=new URL(item.url);
+      need(['https:','http:'].includes(url.protocol)&&!url.username&&!url.password,'Use an HTTP or HTTPS link without credentials');
+      return {key,name:name||url.hostname,url:url.href,mime:null,payload:null,size:0};
+    }
+    const payload=item.payload;
+    need(typeof payload==='string'&&payload.length>0&&/^[a-zA-Z0-9+/]+={0,2}$/.test(payload),'Invalid file');
+    const bytes=Buffer.from(payload,'base64');
+    total+=bytes.length;
+    need(total<=3000000&&bytes.toString('base64')===payload,'Files must total 3 MB or less');
+    const ext=name.split('.').pop()?.toLowerCase();
+    const sig=bytes.subarray(0,12).toString('hex');
+    let mime='application/octet-stream';
+    if((ext==='jpg'||ext==='jpeg')&&sig.startsWith('ffd8ff'))mime='image/jpeg';
+    else if(ext==='png'&&sig.startsWith('89504e470d0a1a0a'))mime='image/png';
+    else if(ext==='webp'&&sig.startsWith('52494646')&&sig.slice(16)==='57454250')mime='image/webp';
+    else if(ext==='pdf'&&sig.startsWith('255044462d'))mime='application/pdf';
+    else if(['docx','xlsx','pptx'].includes(ext||'')&&sig.startsWith('504b0304'))mime='application/zip';
+    else need((ext==='txt'||ext==='csv')&&!bytes.includes(0),'Unsupported file type or incorrect extension');
+    return {key,name,url:null,mime,payload,size:bytes.length};
+  });
+}
+async function attach(q:Query,kind:'task'|'goal',id:number,items:ResourceInput[]){
+  for(const r of items)await q('INSERT INTO assignment_resources(task_id,goal_id,group_key,name,url,mime,payload,size) VALUES(?,?,?,?,?,?,?,?)',
+    kind==='task'?id:null,kind==='goal'?id:null,r.key,r.name,r.url,r.mime,r.payload,r.size);
+}
+async function resourcesFor<T extends {id:number}>(rows:T[],kind:'task'|'goal',u:SessionUser){
+  const target=kind==='task'?'tasks':'goals';
+  const member=kind==='task'?'a.assignee_id=?':'?=ANY(a.members)';
+  const files=await all<{id:number;parent:number}>(`SELECT r.id,r.name,r.url,r.mime,r.size,a.id AS parent
+    FROM assignment_resources r JOIN ${target} a ON a.id=r.${kind}_id
+    WHERE a.id=ANY(?::int[]) AND (? OR a.created_by=? OR ${member}) ORDER BY r.id`,rows.map(r=>r.id),u.role==='admin',u.id,u.id);
+  return rows.map(row=>({...row,resources:files.filter(file=>file.parent===row.id)}));
+}
 const routes: Record<string, Handler> = {
   'POST /api/login': async (req, res, u, b) => {
     const login=String(b.username||'').trim();
@@ -828,8 +873,8 @@ const routes: Record<string, Handler> = {
       (SELECT COUNT(*)::int FROM tasks WHERE goal_id=g.id AND status='submitted') AS submitted,
       (SELECT COUNT(*)::int FROM tasks WHERE goal_id=g.id AND status='not_done') AS not_done
       FROM goals g JOIN departments d ON d.id=g.dept_id`;
-    if (u.role === 'admin') return all(base + ' ORDER BY g.end_date');
-    return all(base + " WHERE g.dept_id=? OR ?=ANY(g.members) OR EXISTS(SELECT 1 FROM plans p WHERE p.id=g.project_id AND (p.details->'departments') @> jsonb_build_array(?::int)) ORDER BY g.end_date", u.dept_id,u.id,u.dept_id);
+    const rows=u.role==='admin'?await all<Goal>(base+' ORDER BY g.end_date'):await all<Goal>(base + " WHERE g.dept_id=? OR ?=ANY(g.members) OR EXISTS(SELECT 1 FROM plans p WHERE p.id=g.project_id AND (p.details->'departments') @> jsonb_build_array(?::int)) ORDER BY g.end_date", u.dept_id,u.id,u.dept_id);
+    return resourcesFor(rows,'goal',u);
   },
   'POST /api/goals': async (req, res, u, b) => {
     allow(u.role !== 'worker');
@@ -843,7 +888,8 @@ const routes: Record<string, Handler> = {
       allow(sameDept(u,project)||(u.role==='manager'&&project.details.departments?.includes(u.dept_id)));
       const dept=u.role==='admin'?project.dept_id:u.dept_id;
       const people=await recipients(q,u,b);
-      await q('INSERT INTO goals(dept_id,title,start_date,end_date,created_by,project_id,members,instructions) VALUES(?,?,?,?,?,?,?,?)',dept,b.title.trim(),b.start_date,b.end_date,u.id,project.id,people.map(p=>p.id),assignmentNotes(b));
+      const [created]=await q('INSERT INTO goals(dept_id,title,start_date,end_date,created_by,project_id,members,instructions) VALUES(?,?,?,?,?,?,?,?) RETURNING id',dept,b.title.trim(),b.start_date,b.end_date,u.id,project.id,people.map(p=>p.id),assignmentNotes(b));
+      await attach(q,'goal',created.id,validateResources(b));
       for(const p of people) await alertMember(q,p.id,'New goal from '+u.name+' · '+b.title);
     });
     return { ok: true };
@@ -851,9 +897,9 @@ const routes: Record<string, Handler> = {
 
   'GET /api/tasks': async (req, res, u): Promise<Task[]> => {
     await runRecurring();
-    if (u.role === 'admin') return all(`${taskSelect} ORDER BY ${prioSort}, t.due`);
-    if (u.role === 'manager') return all(`${taskSelect} WHERE t.dept_id=? ORDER BY ${prioSort}, t.due`, u.dept_id);
-    return all(`${taskSelect} WHERE t.assignee_id=? ORDER BY ${prioSort}, t.due`, u.id);
+    const scope=u.role==='admin'?'':u.role==='manager'?' WHERE t.dept_id=?':' WHERE t.assignee_id=?';
+    const rows=await all<Task>(taskSelect+scope+' ORDER BY '+prioSort+', t.due',...(scope?[u.role==='manager'?u.dept_id:u.id]:[]));
+    return resourcesFor(rows,'task',u);
   },
   'POST /api/tasks': async (req, res, u, b) => {
     allow(u.role !== 'worker');
@@ -864,10 +910,12 @@ const routes: Record<string, Handler> = {
       const people=await recipients(q,u,b,true);
       const {goal,projectId}=await taskParent(q,u,b);
       const instructions=assignmentNotes(b);
+      const items=validateResources(b);
       const batch=crypto.randomUUID();
       for(const person of people){
-        await q('INSERT INTO tasks(dept_id,goal_id,title,assignee_id,priority,due,created_by,updated,batch,project_id,instructions) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+        const [created]=await q('INSERT INTO tasks(dept_id,goal_id,title,assignee_id,priority,due,created_by,updated,batch,project_id,instructions) VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING id',
           person.dept_id,goal?.id||null,b.title.trim(),person.id,b.priority,b.due||goal?.end_date||null,u.id,ymd(new Date()),batch,projectId,instructions);
+        await attach(q,'task',created.id,items);
         await alertMember(q,person.id,'New task from '+u.name+' · '+b.title.trim());
       }
     });
@@ -895,6 +943,44 @@ const routes: Record<string, Handler> = {
     need(await one("UPDATE tasks SET status=?, note=?, updated=? WHERE id=? AND status='submitted' RETURNING id", b.done ? 'done' : 'not_done', String(b.note || '').slice(0, 300), ymd(new Date()), t.id),'Already reviewed');
     await notify(t.assignee_id, `"${t.title}" ${b.done ? "was approved" : "was returned for revision"} by ${u.name}${b.done || !b.note ? '' : ': ' + String(b.note).slice(0, 100)}`);
     return { ok: true };
+  },
+  'GET /api/attachment':async(req,res,u,b,params)=>{
+    const id=Number(params.get('id'));
+    need(Number.isSafeInteger(id),'Invalid attachment');
+    const file=await one(`SELECT r.name,r.mime,r.payload FROM assignment_resources r
+      LEFT JOIN goals g ON g.id=r.goal_id LEFT JOIN tasks t ON t.id=r.task_id
+      WHERE r.id=? AND r.payload IS NOT NULL AND (? OR t.assignee_id=? OR t.created_by=? OR g.created_by=? OR ?=ANY(g.members))`,
+      id,u.role==='admin',u.id,u.id,u.id,u.id);
+    allow(file);
+    const preview=params.get('preview')==='1'&&file.mime.startsWith('image/');
+    return new Response(new Uint8Array(Buffer.from(file.payload,'base64')),{headers:{
+      'Content-Type':preview?file.mime:'application/octet-stream',
+      'Content-Disposition':(preview?'inline':'attachment')+"; filename*=UTF-8''"+encodeURIComponent(file.name).replace(/['()*]/g,c=>'%'+c.charCodeAt(0).toString(16)),
+      'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; sandbox"
+    }});
+  },
+  'POST /api/resources':async(req,res,u,b)=>{
+    allow(u.role==='admin');
+    need(['goal','task'].includes(b.kind)&&Number.isSafeInteger(b.id),'Choose a task or goal');
+    const items=validateResources(b);
+    const goal=b.kind==='goal';
+    await tx(async q=>{
+      const records=goal?await q('SELECT id,title,members FROM goals WHERE id=? FOR UPDATE',b.id):
+        await q('SELECT id,title,ARRAY[assignee_id] members FROM tasks WHERE id=? OR batch=(SELECT batch FROM tasks WHERE id=?) ORDER BY id FOR UPDATE',b.id,b.id);
+      need(records.length,'Assignment no longer available');
+      if(b.remove){
+        const [file]=await q(`SELECT group_key FROM assignment_resources WHERE id=? AND ${goal?'goal':'task'}_id=?`,+b.remove,b.id);
+        need(file,'Resource no longer available');
+        await q('DELETE FROM assignment_resources WHERE group_key=?',file.group_key);
+      }else{
+        need(items.length,'Choose files or add a link');
+        for(const record of records){
+          await attach(q,b.kind,record.id,items);
+          for(const id of record.members)await alertMember(q,id,'New resources · '+record.title);
+        }
+      }
+    });
+    return {ok:true};
   },
   'GET /api/proof': async (req, res, u, b, q) => {
     const t = await one<{ dept_id: number; assignee_id: number; proof: Uint8Array | null }>('SELECT dept_id,assignee_id,proof FROM tasks WHERE id=?', Number(q.get('id')));
@@ -969,7 +1055,7 @@ export async function handle(req: Request, pathStr: string): Promise<Response> {
     if (req.method === 'POST') {
       need((req.headers.get('content-type') || '').startsWith('application/json'), 'json only');
       const s = await req.text();
-      if (s.length > 3e5) throw new HttpError(413, 'too big');
+      if (s.length > (['POST /api/goals','POST /api/tasks','POST /api/resources'].includes(route)?4200000:300000)) throw new HttpError(413, 'too big');
       try { b = JSON.parse(s || '{}'); } catch { throw new HttpError(400, 'bad json'); }
     }
     out = await h(req, res, u as SessionUser, b, url.searchParams); // null only for login, which ignores it
@@ -980,6 +1066,7 @@ export async function handle(req: Request, pathStr: string): Promise<Response> {
     status = e instanceof HttpError ? e.code : down ? 503 : 500;
     out = { error: e instanceof HttpError ? e.message : down ? 'The database is not reachable. Restart the app with: npm run dev' : 'server error' };
   }
+  if(out instanceof Response)return out;
   const file = out as FileOut | null;
   if (file?.__file) return new Response(file.body, { headers: { 'Content-Type': file.type, 'Content-Disposition': `attachment; filename="${file.__file}"`, 'Cache-Control': 'no-store' } });
   if (Buffer.isBuffer(out)) return new Response(new Uint8Array(out), { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store' } });

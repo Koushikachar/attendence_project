@@ -1,4 +1,5 @@
 'use client';
+import {Resources,ResourceAdmin} from './Resources';
 import {AdminDesk,groups,names,paths} from './AdminDesk';
 import {Assignment,Reports,type Fields} from './DeskForms';
 import { useState, useEffect, useCallback, createContext, useContext, useRef } from 'react';
@@ -134,11 +135,11 @@ export default function App() {
         <button aria-label="Sign out" title="Sign out" onClick={async () => { await api('logout', {}); setTab(null); setMe(null); }}><Ico d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4M16 17l5-5-5-5M21 12H9" /></button></div>
     </aside>
     <main className="content" ref={main}>
-      {isAdmin?<Del.Provider value={del}><AdminDesk me={me} meta={meta} page={cur} go={openPage}
+      {isAdmin?<Del.Provider value={del}><ResourceAdmin.Provider value={true}><AdminDesk me={me} meta={meta} page={cur} go={openPage}
         remove={id=>del('plan',id,'Delete this project? Linked goals will be kept.')}
         table={(rows,reload)=><TaskTable list={rows} review onChange={reload}/>}
         tools={<><div className="undo noprint">{!!hist.undo.length&&<button className="b ghost sm" onClick={undo}>Undo</button>}{!!hist.redo.length&&<button className="b ghost sm" onClick={redo}>Redo</button>}</div><Bell/></>}>
-        {renderView}</AdminDesk></Del.Provider>:<>
+        {renderView}</AdminDesk></ResourceAdmin.Provider></Del.Provider>:<>
       <div className="top"><h1>{cur==='Dashboard'?(me.role==='worker'?'My dashboard':me.hr?'HR & Finance dashboard':me.role==='admin'?'Administrator dashboard':'Team dashboard'):cur}</h1><time>{new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}</time>
         {(me.role !== 'worker'||me.marketing) && <div className="undo noprint"><button className="b ghost sm" disabled={!hist.undo.length} onClick={undo} title="Undo (Ctrl+Z)" aria-label="Undo"><Ico d="M9 14L4 9l5-5M4 9h10.5a5.5 5.5 0 010 11H11" /></button>
           <button className="b ghost sm" disabled={!hist.redo.length} onClick={redo} title="Redo (Ctrl+Y)" aria-label="Redo"><Ico d="M15 14l5-5-5-5M20 9H9.5a5.5 5.5 0 000 11H13" /></button></div>}<Bell /></div>
@@ -359,7 +360,7 @@ function EmployeeDashboard({me,go}:{me:Me;go:(tab:string)=>void}){
         {(showDone?submitted:open).map(t=><article key={t.id}>
           <div className="mute">{[t.project,t.goal].filter(Boolean).join(' › ')}</div>
           <div className="head"><h3>{t.title}</h3><Pill s={t.priority}/></div>
-          {t.instructions&&<div className="assignmentNote">{t.instructions}</div>}
+          {t.instructions&&<div className="assignmentNote">{t.instructions}</div>}<Resources kind="task" item={t}/>
           {t.note&&<p>Review feedback · {t.note}</p>}
           <div className="row"><span className={t.due&&t.due<today&&!showDone?'lateText':'mute'}>{!t.due?'No deadline':t.due===today?'Due today':(t.due<today&&!showDone?'Overdue · ':'Due ')+t.due}</span>
           <Pill s={t.status}/><button className="b ghost sm" onClick={()=>go('My tasks')}>Open tasks →</button></div>
@@ -483,7 +484,7 @@ function GoalList({ goals, canDelete, assign }: { goals: Goal[]; canDelete?: boo
   return goals.map(g => {
     const pct = g.total ? Math.round(g.done / g.total * 100) : 0, late = g.end_date < today && pct < 100;
     return <div className="goal" key={g.id}>
-      <div className="gh"><span>{g.project&&<div className="mute">{g.project}</div>}<b>{g.title}</b>{g.instructions&&<div className="assignmentNote">{g.instructions}</div>}{g.names.length>0&&<div className='mute'>{g.names.join(', ')}</div>} {late && <span className="pill absent">overdue</span>}<span className="mute"> · {g.dept} · {g.start_date} → {g.end_date}</span></span>
+      <div className="gh"><span>{g.project&&<div className="mute">{g.project}</div>}<b>{g.title}</b>{g.instructions&&<div className="assignmentNote">{g.instructions}</div>}<Resources kind="goal" item={g}/>{g.names.length>0&&<div className='mute'>{g.names.join(', ')}</div>} {late && <span className="pill absent">overdue</span>}<span className="mute"> · {g.dept} · {g.start_date} → {g.end_date}</span></span>
         <span className="row"><span className="mute mono">{g.done}/{g.total} done{g.submitted ? ` · ${g.submitted} to review` : ''}{g.not_done ? ` · ${g.not_done} require revision` : ''}</span>
           {assign&&g.project_id&&<button className="b ghost sm" onClick={()=>assign(g)}>+ Task</button>}{canDelete && <button className="icon-btn" aria-label={`Delete goal ${g.title}`} title="Delete goal" onClick={() => del('goal', g.id)}><Ico d={TRASH} /></button>}</span></div>
       <div className="bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label={`${g.title} progress`}><i style={{ width: pct + '%' }} /></div>
@@ -500,7 +501,7 @@ function TaskTable({ list, review, mine, onChange }: { list: Task[]; review?: bo
   return <>
     <table><thead><tr><th>Task</th><th>Priority</th><th>Department / goal</th><th>Assignee</th><th>Due</th><th>Status</th><th></th></tr></thead><tbody>
       {list.map(t => <tr key={t.id}>
-        <td>{t.title}{t.instructions&&<div className="assignmentNote">{t.instructions}</div>}{t.note && <div className="mute">Note: {t.note}</div>}
+        <td>{t.title}{t.instructions&&<div className="assignmentNote">{t.instructions}</div>}<Resources kind="task" item={t}/>{t.note && <div className="mute">Note: {t.note}</div>}
           {t.has_proof && <a href={`/api/proof?id=${t.id}`} target="_blank" rel="noreferrer"><img className="thumb" style={{ marginTop: 6 }} alt={`Proof for ${t.title}`} src={`/api/proof?id=${t.id}`} /></a>}</td>
         <td><Pill s={t.priority} /></td>
         <td>{t.dept}<div className='mute'>{[t.company,t.area,t.project].filter(Boolean).join(' · ')}</div>{t.goal && <div className="mute">{t.goal}</div>}</td><td><b>{t.assignee}</b>{t.team.length>1&&<div className='mute'>Team · {t.team.join(', ')}</div>}</td><td>{t.due || '—'}</td><td><Pill s={t.status} /></td>
@@ -914,7 +915,7 @@ function Planner({kind,me,meta,dname}:ViewProps & {kind:Plan['kind']}) {
             <div className="projectCompletion"><progress aria-label="Project progress" value={p.task_done} max={p.task_total||1}/>{p.task_total?Math.round(100*p.task_done/p.task_total)+'% · '+p.task_done+'/'+p.task_total+' tasks':'No tasks yet'}</div>
             {edit&&!p.finished&&p.departments.includes(me.dept_id??-1)&&<button className="b sm" onClick={()=>assign({mode:"goal",project:String(p.id)})}>+ Goal</button>}</>}
           {!posts&&(!linked.length?'No goals linked':linked.map(g=><div className="goalBranch" key={g.id}><b>{g.title}</b> · {g.done}/{g.total} tasks complete
-            {g.instructions&&<div className="assignmentNote">{g.instructions}</div>}
+            {g.instructions&&<div className="assignmentNote">{g.instructions}</div>}<Resources kind="goal" item={g}/>
             {edit&&!p.finished&&g.dept_id===me.dept_id&&<button className="b ghost sm" onClick={()=>assign({project:String(p.id),goal:String(g.id)})}>+ Task</button>}</div>))}</div>
           {edit&&(me.role==='admin'||p.dept_id===me.dept_id)&&<div className="row"><Remove kind="plan" id={p.id} name={p.title}/><button className="b ghost sm" onClick={()=>save('plans/status',{id:p.id,finished:!p.finished})}>{p.finished?'Reopen':posts?'Mark published':'Complete'}</button></div>}
         </article>
