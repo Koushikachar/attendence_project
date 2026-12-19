@@ -17,10 +17,10 @@ interface AttendanceRow { manual?: import('./types').DayStatus | null;
 /** A handler result sent as a file download. */
 interface FileOut { __file: string; type: string; body: string }
 type Gps = Pick<Place, 'lat' | 'lng' | 'acc'>;
-declare global { var __fails: Map<string, { n: number; until: number }> | undefined }
+
 
 const WEEK_OFF = (process.env.WEEK_OFF ?? '0').split(',').filter(Boolean).map(Number); // 0 = Sunday holiday
-const PRIORITIES = ['very_important', 'important', 'less_important', 'optional'];
+const PRIORITIES = ['urgent','very_important', 'important', 'less_important', 'optional'];
 
 const isOff = (d: string) => WEEK_OFF.includes(new Date(d + 'T00:00:00').getDay());
 const addDays = (d: string, n: number) => { const x = new Date(d + 'T00:00:00'); x.setDate(x.getDate() + n); return ymd(x); };
@@ -39,7 +39,53 @@ function need(c: unknown, m: string): asserts c { if (!c) throw new HttpError(40
 function allow(c: unknown): asserts c { if (!c) throw new HttpError(403, 'forbidden'); }
 
 // ---- sessions (stored in the DB so they survive reloads and multiple servers)
-const getSid = (req: Request) => /(?:^|; )sid=([a-f0-9]+)/.exec(req.headers.get('cookie') || '')?.[1];
+const digest=(value:string)=>crypto.createHash('sha256').update(value).digest('hex');
+const getSid=(req:Request)=>{
+  const raw=/(?:^|;\s*)sid=([a-f0-9]{48}|[a-f0-9]{64})(?:;|$)/.exec(req.headers.get('cookie')||'')?.[1];
+  // Legacy 12-hour sessions expire naturally. New cookies are never stored verbatim.
+  return raw?.length===64?'v2:'+digest(raw):raw;
+};
+const secureCookie=(req:Request)=>new URL(req.url).protocol==='https:'||req.headers.get('x-forwarded-proto')==='https'||process.env.VERCEL==='1';
+const cookieFor=(req:Request,value:string)=>'sid='+value+'; HttpOnly; SameSite=Strict; Path=/; Max-Age='+(value?'43200':'0')+(secureCookie(req)?'; Secure':'');
+function newPassword(value:unknown){
+  need(typeof value==='string'&&value.trim().length>=15&&value.length<=128,'Use a password of 15 to 128 characters.');
+}
+async function checkLimit(bucket:string){
+  const now=Date.now();
+  const allowed=await one(`INSERT INTO sign_in_limits(bucket,attempts,expires) VALUES(?,1,?)
+    ON CONFLICT(bucket) DO UPDATE SET
+    attempts=CASE WHEN sign_in_limits.expires<=? THEN 1 ELSE sign_in_limits.attempts+1 END,
+    expires=CASE WHEN sign_in_limits.expires<=? THEN excluded.expires ELSE sign_in_limits.expires END
+    WHERE sign_in_limits.attempts<5 OR sign_in_limits.expires<=? RETURNING attempts`,bucket,now+300000,now,now,now);
+  if(!allowed)throw new HttpError(429,'Too many attempts. Try again in five minutes.');
+}
+async function readBody(req:Request,limit:number):Promise<Body>{
+  const origin=req.headers.get('origin');
+  const site=req.headers.get('sec-fetch-site');
+  // Next may construct req.url with an internal hostname even for a direct request.
+  const url=new URL(req.url);
+  const host=req.headers.get('host')||url.host;
+  const protocol=process.env.VERCEL&&req.headers.has('host')?'https:':url.protocol;
+  allow((!site||site==='same-origin'||site==='none')&&(!origin||origin===protocol+'//'+host.toLowerCase()));
+  need(req.headers.get('content-type')?.split(';')[0].trim().toLowerCase()==='application/json','JSON required');
+  if(Number(req.headers.get('content-length'))>limit)throw new HttpError(413,'Request is too large');
+  const reader=req.body?.getReader();
+  if(!reader)return {};
+  const decoder=new TextDecoder();
+  let text='',size=0;
+  for(;;){
+    const chunk=await reader.read();
+    if(chunk.done)break;
+    size+=chunk.value.byteLength;
+    if(size>limit){await reader.cancel();throw new HttpError(413,'Request is too large')}
+    text+=decoder.decode(chunk.value,{stream:true});
+  }
+  let data;
+  try{data=JSON.parse((text+decoder.decode())||'{}')}catch{throw new HttpError(400,'Invalid JSON')}
+  need(data&&typeof data==='object'&&!Array.isArray(data),'Expected a JSON object');
+  return data;
+}
+
 async function getUser(req: Request): Promise<SessionUser | null> {
   const t = getSid(req);
   if (!t) return null;
@@ -49,7 +95,7 @@ async function getUser(req: Request): Promise<SessionUser | null> {
   if (Date.now() - seen > 30e3) await run('UPDATE sessions SET seen=? WHERE token=?', Date.now(), t); // heartbeat = online (online window is 2 min)
   return u;
 }
-const fails = (globalThis.__fails ??= new Map());
+
 
 // HR and Finance are a single administrator-assigned role. Department names alone never grant financial access.
 const finance = (u:SessionUser) => u.role==='admin' || (u.role==='manager' && u.hr);
@@ -140,7 +186,7 @@ const taskSelect = `SELECT ARRAY(SELECT m.name FROM tasks sibling JOIN users m O
   LEFT JOIN plans pr ON pr.id=coalesce(t.project_id,g.project_id)
   LEFT JOIN workspace org ON org.id=coalesce(nullif(pr.details->>'business','')::int,t.business_id)
   LEFT JOIN workspace unit ON unit.id=coalesce(nullif(pr.details->>'vertical','')::int,t.vertical_id)`;
-const prioSort = `CASE t.priority WHEN 'very_important' THEN 0 WHEN 'important' THEN 1 WHEN 'less_important' THEN 2 ELSE 3 END`;
+const prioSort = `CASE t.priority WHEN 'urgent' THEN -1 WHEN 'very_important' THEN 0 WHEN 'important' THEN 1 WHEN 'less_important' THEN 2 ELSE 3 END`;
 const upsertAtt = 'INSERT INTO attendance(user_id,date,check_in,selfie) VALUES(?,?,?,?) ON CONFLICT(user_id,date) DO UPDATE SET check_in=EXCLUDED.check_in, selfie=EXCLUDED.selfie,manual=NULL';
 
 // ---- delete / undo / redo. A delete saves the item and everything removed with it, so undo can put it all back.
@@ -271,41 +317,59 @@ function validateResources(b:Body):ResourceInput[]{
     return {key,name,url:null,mime,payload,size:bytes.length};
   });
 }
-async function attach(q:Query,kind:'task'|'goal',id:number,items:ResourceInput[]){
-  for(const r of items)await q('INSERT INTO assignment_resources(task_id,goal_id,group_key,name,url,mime,payload,size) VALUES(?,?,?,?,?,?,?,?)',
-    kind==='task'?id:null,kind==='goal'?id:null,r.key,r.name,r.url,r.mime,r.payload,r.size);
+async function attach(q:Query,kind:'task'|'goal',id:number,items:ResourceInput[],output=false,contributor:number|null=null){
+  for(const r of items)await q('INSERT INTO assignment_resources(task_id,goal_id,group_key,name,url,mime,payload,size,output,contributor) VALUES(?,?,?,?,?,?,?,?,?,?)',
+    kind==='task'?id:null,kind==='goal'?id:null,r.key,r.name,r.url,r.mime,r.payload,r.size,output,contributor);
 }
 async function resourcesFor<T extends {id:number}>(rows:T[],kind:'task'|'goal',u:SessionUser){
   const target=kind==='task'?'tasks':'goals';
   const member=kind==='task'?'a.assignee_id=?':'?=ANY(a.members)';
-  const files=await all<{id:number;parent:number}>(`SELECT r.id,r.name,r.url,r.mime,r.size,a.id AS parent
+  const files=await all<{id:number;parent:number}>(`SELECT r.id,r.name,r.url,r.mime,r.size,r.output,(SELECT name FROM users WHERE id=r.contributor) AS author,a.id AS parent
     FROM assignment_resources r JOIN ${target} a ON a.id=r.${kind}_id
     WHERE a.id=ANY(?::int[]) AND (? OR a.created_by=? OR ${member}) ORDER BY r.id`,rows.map(r=>r.id),u.role==='admin',u.id,u.id);
-  return rows.map(row=>({...row,resources:files.filter(file=>file.parent===row.id)}));
+  return rows.map(row=>({...row,canShare:kind==='goal'?(row as Body).members.includes(u.id):(row as Body).assignee_id===u.id,resources:files.filter(file=>file.parent===row.id)}));
 }
+async function proposalParent(q:Query,goal:boolean,parent:number,author:number){
+  const [record]=await q(`SELECT p.id AS project_id,p.dept_id AS project_dept,a.dept_id AS author_dept,g.end_date
+    FROM users a JOIN plans p ON p.kind='project' AND NOT p.finished
+    LEFT JOIN goals g ON g.project_id=p.id AND g.id=?
+    WHERE a.id=? AND a.role='worker' AND ${goal?
+      "(p.id=? AND (a.dept_id=p.dept_id OR a.id=ANY(p.members) OR (p.details->'departments') @> jsonb_build_array(a.dept_id)))":
+      "(g.id=? AND (a.dept_id=g.dept_id OR a.id=ANY(g.members) OR (p.details->'departments') @> jsonb_build_array(a.dept_id)))"}
+    FOR SHARE OF p,a`,parent,author,parent);
+  need(record,'Select an accessible, active project or goal');
+  return record;
+}
+const dummyHash=hash(crypto.randomBytes(32).toString('hex'));
 const routes: Record<string, Handler> = {
   'POST /api/login': async (req, res, u, b) => {
     const login=String(b.username||'').trim();
+    need(typeof b.password==='string'&&typeof b.username==='string','Enter your ID and password.');
     const row=await one('SELECT * FROM users WHERE username=? OR d2h_id=?',login,login);
-    // Both IDs share one sign-in attempt limit.
-    const key=(row?.username??login).toLowerCase(), f=fails.get(key);
-    if (f && f.n >= 5 && f.until > Date.now()) throw new HttpError(429, 'too many attempts, wait 5 min');
-    if (!row || !verify(String(b.password || ''), row.pass)) {
-      fails.set(key, { n: (f?.n || 0) + 1, until: Date.now() + 5 * 60e3 });
-      throw new HttpError(401, 'Incorrect employee ID or password.');
-    }
-    fails.delete(key);
-    await run('DELETE FROM sessions WHERE exp<?', Date.now());
-    const t = crypto.randomBytes(24).toString('hex');
-    await run('INSERT INTO sessions(token,user_id,exp,seen) VALUES(?,?,?,?)', t, row.id, Date.now() + 12 * 3600e3, Date.now());
-    const https = new URL(req.url).protocol === 'https:' || req.headers.get('x-forwarded-proto') === 'https';
-    res.cookie = `sid=${t}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200${https ? '; Secure' : ''}`;
+    // Bound storage for unknown IDs and share the counter across account aliases.
+    const bucket=row?'account:'+row.id:'unknown:'+digest(login.toLowerCase()).slice(0,3);
+    await checkLimit(bucket);
+    const valid=verify(String(b.password||''),row?.pass??dummyHash);
+    if(!valid||!row)throw new HttpError(401,'Incorrect employee ID or password.');
+    const raw=crypto.randomBytes(32).toString('hex');
+    await tx(async q=>{
+      const [current]=await q('SELECT pass FROM users WHERE id=? FOR SHARE',row.id);
+      allow(current?.pass===row.pass);
+      await q('DELETE FROM sign_in_limits WHERE bucket=? OR expires<=?',bucket,Date.now());
+      await q('DELETE FROM sessions WHERE exp<? OR token=?',Date.now(),getSid(req)??'');
+      await q('INSERT INTO sessions(token,user_id,exp,seen) VALUES(?,?,?,?)','v2:'+digest(raw),row.id,Date.now()+43200000,Date.now());
+    });
+    res.cookie=cookieFor(req,raw);
     return { ok: true };
   },
   'POST /api/logout': async (req, res, u) => {
     await run('DELETE FROM sessions WHERE token=?', getSid(req));
-    res.cookie = 'sid=; Max-Age=0; Path=/';
+    res.cookie=cookieFor(req,'');
     return { ok: true };
+  },
+  'POST /api/sessions/revoke':async(req,res,u)=>{
+    await run('DELETE FROM sessions WHERE user_id=? AND token<>?',u.id,getSid(req));
+    return {ok:true};
   },
   'GET /api/me': async (req, res, u): Promise<Me> => ({ ...u, finance:finance(u),marketing:marketing(u),technology:/^(tech|technology|engineering|it)$/i.test(u.department?.trim()||""),config: { ...(await myWindows(u)), reportDue:await setting('report_due')||plannerDefaults.report_due,focusMinutes:Number(await setting('focus_minutes')||plannerDefaults.focus_minutes),priorityLimit:Number(await setting('priority_limit')||plannerDefaults.priority_limit),locationRequired:await locationRequired(u),strict:await selfieRequired(u),gps:!u.remote&&!!(await setting('office_lat'))&&!!(await setting('office_lng')) } }),
 
@@ -469,7 +533,7 @@ const routes: Record<string, Handler> = {
     need(!/^EMP-/i.test(b.username),'Use D2H- instead of EMP- or leave the ID blank to generate one.');
     need(!await one('SELECT id FROM users WHERE lower(d2h_id)=lower(?) OR lower(username)=lower(?)',b.username,b.username),'This employee ID is already in use.');
     need(String(b.name || '').trim() && /^[\w.-]{3,30}$/.test(b.username || ''), 'Enter a name and an employee ID of 3 to 30 characters.');
-    need(String(b.password || '').length >= 6, 'password min 6 chars');
+    newPassword(b.password);
     need(['admin', 'manager', 'worker'].includes(b.role), 'bad role');
     const salary = +b.salary || 0;
     need(salary >= 0, 'bad salary');
@@ -485,7 +549,11 @@ const routes: Record<string, Handler> = {
     allow(target && (u.role === 'admin' || (u.hr && target.role==='worker')));
     if (target.role === 'manager') {
       allow(u.role === 'admin');
-      await run('UPDATE users SET hr=? WHERE id=?', b.hr === true, +b.id);
+      need(typeof b.hr==='boolean','Choose HR access');
+      await tx(async q=>{
+        const changed=await q('UPDATE users SET hr=? WHERE id=? AND hr<>? RETURNING id',b.hr,+b.id,b.hr);
+        if(changed.length)await q('DELETE FROM sessions WHERE user_id=?',+b.id);
+      });
     } else {
       allow(target.role === 'worker');
       await run('UPDATE users SET remote=? WHERE id=?', b.remote === true, +b.id);
@@ -496,14 +564,16 @@ const routes: Record<string, Handler> = {
     allow(u.role === 'admin');
     const x = await one('SELECT * FROM users WHERE id=?', +b.id);
     need(x, 'Employee not found');
+    if(b.password!==undefined){allow(x.id!==u.id);newPassword(b.password)}
     if (b.salary !== undefined) { need(+b.salary >= 0, 'bad salary'); await run('UPDATE users SET salary=? WHERE id=?', +b.salary, x.id); }
     if (b.shift_id !== undefined) await run('UPDATE users SET shift_id=? WHERE id=?', +b.shift_id || null, x.id);
     if (b.created !== undefined) { need(DATE.test(b.created) && b.created <= ymd(new Date()), 'joining date must be a date up to today'); await run('UPDATE users SET created=? WHERE id=?', b.created, x.id); }
     if (b.password !== undefined) {
-      need(String(b.password).length >= 6, 'password min 6 chars');
-      await run('UPDATE users SET pass=? WHERE id=?', hash(String(b.password)), x.id);
-      await run('DELETE FROM sessions WHERE user_id=? AND token!=?', x.id, getSid(req)); // signs out their other devices
-      fails.delete(x.username.toLowerCase());
+      await tx(async q=>{
+        await q('UPDATE users SET pass=? WHERE id=?',hash(b.password),x.id);
+        await q('DELETE FROM sessions WHERE user_id=?',x.id);
+        await q('DELETE FROM sign_in_limits WHERE bucket=?','account:'+x.id);
+      });
     }
     if (b.phone !== undefined) await run('UPDATE users SET phone=? WHERE id=?', String(b.phone).replace(/[^\d]/g, '') || null, x.id);
     return { ok: true };
@@ -511,10 +581,16 @@ const routes: Record<string, Handler> = {
   // Change your own password; every other device is signed out.
   'POST /api/password': async (req, res, u, b) => {
     const x = (await one<{ pass: string }>('SELECT pass FROM users WHERE id=?', u.id))!;
-    need(verify(String(b.old || ''), x.pass), 'Current password is wrong.');
-    need(String(b.password || '').length >= 6, 'New password needs 6 or more characters.');
-    await run('UPDATE users SET pass=? WHERE id=?', hash(String(b.password)), u.id);
-    await run('DELETE FROM sessions WHERE user_id=? AND token!=?', u.id, getSid(req));
+    newPassword(b.password);
+    const bucket='change:'+u.id;
+    await checkLimit(bucket);
+    need(verify(String(b.old||''),x.pass),'Current password is wrong.');
+    need(b.password!==b.old,'Choose a different password.');
+    await tx(async q=>{
+      need((await q('UPDATE users SET pass=? WHERE id=? AND pass=? RETURNING id',hash(b.password),u.id,x.pass)).length,'Sign in again.');
+      await q('DELETE FROM sessions WHERE user_id=? AND token<>?',u.id,getSid(req));
+      await q('DELETE FROM sign_in_limits WHERE bucket=? OR bucket=?',bucket,'account:'+u.id);
+    });
     return { ok: true };
   },
   'POST /api/shifts': async (req, res, u, b) => {
@@ -866,6 +942,64 @@ const routes: Record<string, Handler> = {
     need(entry,'That reference is already recorded');
     return {ok:true};
   },
+  'GET /api/proposals':async(req,res,u)=>{
+    return all(`SELECT w.id,w.kind,w.title,w.status,w.instructions,w.start_date,w.due,w.feedback,w.priority,
+      a.name AS author,p.title AS project,g.title AS goal,
+      (SELECT json_agg(json_build_object('id',n,'name',f->>'name','mime',f->>'mime','url',f->>'url','size',f->'size'))
+        FROM jsonb_array_elements(w.files) WITH ORDINALITY AS x(f,n)) AS resources
+      FROM work_proposals w JOIN users a ON a.id=w.author
+      LEFT JOIN goals g ON w.kind='task' AND g.id=w.parent
+      LEFT JOIN plans p ON p.id=CASE WHEN w.kind='goal' THEN w.parent ELSE g.project_id END
+      WHERE (w.author=? OR ?) ORDER BY (w.status='pending') DESC,w.id DESC`,u.id,finance(u));
+  },
+  'POST /api/proposals':async(req,res,u,b)=>{
+    allow(u.role==='worker');
+    const goal=b.kind==='goal',parent=Number(goal?b.project_id:b.goal_id);
+    need((goal||b.kind==='task')&&Number.isSafeInteger(parent)&&parent>0,'Choose a project or goal');
+    const title=String(b.title||'').trim(),due=goal?b.end_date:b.due;
+    need(title&&title.length<=240,'Enter a title');
+    need(!due||DATE.test(due),'Invalid due date');
+    if(goal)need(DATE.test(b.start_date||'')&&due&&due>=b.start_date,'Choose valid goal dates');
+    await tx(async q=>{
+      await proposalParent(q,goal,parent,u.id);
+      await q('INSERT INTO work_proposals(author,kind,parent,title,instructions,start_date,due,files) VALUES(?,?,?,?,?,?,?,?::jsonb)',
+        u.id,b.kind,parent,title,assignmentNotes(b),goal?b.start_date:null,due||null,JSON.stringify(validateResources(b)));
+      await q("INSERT INTO notifications(user_id,text) SELECT id,? FROM users WHERE role='admin' OR (role='manager' AND hr)",u.name+' proposed a '+b.kind+' · '+title);
+    });
+    return {ok:true};
+  },
+  'POST /api/proposals/decide':async(req,res,u,b)=>{
+    allow(finance(u));
+    need(typeof b.approve==='boolean','Choose approve or decline');
+    await tx(async q=>{
+      const [w]=await q("SELECT * FROM work_proposals WHERE id=? AND status='pending' FOR UPDATE",+b.id);
+      need(w,'Proposal already reviewed or unavailable');
+      const status=b.approve?'approved':'declined',feedback=String(b.feedback||'').trim().slice(0,500);
+      if(b.approve){
+        need(PRIORITIES.includes(b.priority),'Choose a priority');
+        const goal=w.kind==='goal';
+        const parent=await proposalParent(q,goal,w.parent,w.author);
+        const [created]=goal?
+          await q('INSERT INTO goals(dept_id,title,start_date,end_date,created_by,project_id,members,instructions,priority) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id',
+            parent.project_dept,w.title,w.start_date,w.due,u.id,parent.project_id,[w.author],w.instructions,b.priority):
+          await q('INSERT INTO tasks(dept_id,goal_id,title,assignee_id,priority,due,created_by,updated,project_id,instructions) VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id',
+            parent.author_dept,w.parent,w.title,w.author,b.priority,w.due||parent.end_date,u.id,ymd(new Date()),parent.project_id,w.instructions);
+        await attach(q,w.kind,created.id,w.files);
+      }
+      await q("UPDATE work_proposals SET status=?,reviewer=?,priority=?,feedback=?,files='[]' WHERE id=?",status,u.id,b.approve?b.priority:null,feedback,w.id);
+      await alertMember(q,w.author,u.name+' '+status+' your '+w.kind+' · '+w.title+(feedback?' · '+feedback:''));
+    });
+    return {ok:true};
+  },
+  'POST /api/priority':async(req,res,u,b)=>{
+    allow(u.role==='admin');
+    need(PRIORITIES.includes(b.priority),'Choose a priority');
+    need(b.kind==='goal'||b.kind==='task','Invalid item');
+    const updated=b.kind==='goal'?await one('UPDATE goals SET priority=? WHERE id=? RETURNING id',b.priority,+b.id):
+      await one('UPDATE tasks SET priority=? WHERE id=? OR batch=(SELECT batch FROM tasks WHERE id=?) RETURNING id',b.priority,+b.id,+b.id);
+    need(updated,'Assignment not found');
+    return {ok:true};
+  },
   'GET /api/goals': async (req, res, u): Promise<Goal[]> => {
     const base = `SELECT g.*, (SELECT title FROM plans WHERE id=g.project_id) AS project, ARRAY(SELECT name FROM users WHERE id=ANY(g.members) ORDER BY name) names, d.name AS dept,
       (SELECT COUNT(*)::int FROM tasks WHERE goal_id=g.id) AS total,
@@ -879,6 +1013,7 @@ const routes: Record<string, Handler> = {
   'POST /api/goals': async (req, res, u, b) => {
     allow(u.role !== 'worker');
     need(String(b.title || '').trim(), 'title required');
+    need(PRIORITIES.includes(b.priority??'important'),'Choose a priority');
     need(+b.project_id>0,'Choose a project for this goal');
     need(DATE.test(b.start_date || '') && DATE.test(b.end_date || ''), 'start and end date required');
     need(b.end_date >= b.start_date, 'end date is before start date');
@@ -888,7 +1023,7 @@ const routes: Record<string, Handler> = {
       allow(sameDept(u,project)||(u.role==='manager'&&project.details.departments?.includes(u.dept_id)));
       const dept=u.role==='admin'?project.dept_id:u.dept_id;
       const people=await recipients(q,u,b);
-      const [created]=await q('INSERT INTO goals(dept_id,title,start_date,end_date,created_by,project_id,members,instructions) VALUES(?,?,?,?,?,?,?,?) RETURNING id',dept,b.title.trim(),b.start_date,b.end_date,u.id,project.id,people.map(p=>p.id),assignmentNotes(b));
+      const [created]=await q('INSERT INTO goals(dept_id,title,start_date,end_date,created_by,project_id,members,instructions,priority) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id',dept,b.title.trim(),b.start_date,b.end_date,u.id,project.id,people.map(p=>p.id),assignmentNotes(b),b.priority??'important');
       await attach(q,'goal',created.id,validateResources(b));
       for(const p of people) await alertMember(q,p.id,'New goal from '+u.name+' · '+b.title);
     });
@@ -931,7 +1066,10 @@ const routes: Record<string, Handler> = {
       need(m && m[1].length < 250000, 'proof must be a small JPEG photo');
       proof = Buffer.from(m[1], 'base64');
     }
-    need(await one("UPDATE tasks SET status='submitted', updated=?, proof=COALESCE(?, proof) WHERE id=? AND status IN ('open','not_done') RETURNING id", ymd(new Date()),proof,t.id),'Already submitted');
+    await tx(async q=>{
+    need((await q("UPDATE tasks SET status='submitted', updated=?, proof=COALESCE(?, proof) WHERE id=? AND status IN ('open','not_done') RETURNING id", ymd(new Date()),proof,t.id)).length,'Already submitted');
+    await attach(q,'task',t.id,validateResources(b),true,u.id);
+    });
     await notifyBosses(t.dept_id, `${u.name} submitted for review: ${t.title}`, u.id,false);
     return { ok: true };
   },
@@ -947,7 +1085,11 @@ const routes: Record<string, Handler> = {
   'GET /api/attachment':async(req,res,u,b,params)=>{
     const id=Number(params.get('id'));
     need(Number.isSafeInteger(id),'Invalid attachment');
-    const file=await one(`SELECT r.name,r.mime,r.payload FROM assignment_resources r
+    const proposal=Number(params.get('proposal'));
+    const file=proposal?await one(`SELECT f->>'name' AS name,f->>'mime' AS mime,f->>'payload' AS payload
+      FROM work_proposals w CROSS JOIN jsonb_array_elements(w.files) WITH ORDINALITY AS x(f,n)
+      WHERE w.id=? AND n=? AND (? OR w.author=?) AND f->>'payload' IS NOT NULL`,proposal,id,finance(u),u.id):
+      await one(`SELECT r.name,r.mime,r.payload FROM assignment_resources r
       LEFT JOIN goals g ON g.id=r.goal_id LEFT JOIN tasks t ON t.id=r.task_id
       WHERE r.id=? AND r.payload IS NOT NULL AND (? OR t.assignee_id=? OR t.created_by=? OR g.created_by=? OR ?=ANY(g.members))`,
       id,u.role==='admin',u.id,u.id,u.id,u.id);
@@ -960,11 +1102,19 @@ const routes: Record<string, Handler> = {
     }});
   },
   'POST /api/resources':async(req,res,u,b)=>{
-    allow(u.role==='admin');
     need(['goal','task'].includes(b.kind)&&Number.isSafeInteger(b.id),'Choose a task or goal');
     const items=validateResources(b);
     const goal=b.kind==='goal';
     await tx(async q=>{
+      if(u.role!=='admin'){
+        const [record]=goal?await q('SELECT * FROM goals WHERE id=? AND ?=ANY(members) FOR SHARE',b.id,u.id):
+          await q("SELECT * FROM tasks WHERE id=? AND assignee_id=? AND status IN ('open','not_done') FOR SHARE",b.id,u.id);
+        allow(record&&!b.remove);
+        need(items.length,'Add a file or link');
+        await attach(q,b.kind,b.id,items,b.output===true,u.id);
+        await q("INSERT INTO notifications(user_id,text) SELECT id,? FROM users WHERE (role='admin' OR id=?) AND id<>?",u.name+' added '+(b.output?'output':'resources')+' · '+record.title,record.created_by,u.id);
+        return;
+      }
       const records=goal?await q('SELECT id,title,members FROM goals WHERE id=? FOR UPDATE',b.id):
         await q('SELECT id,title,ARRAY[assignee_id] members FROM tasks WHERE id=? OR batch=(SELECT batch FROM tasks WHERE id=?) ORDER BY id FOR UPDATE',b.id,b.id);
       need(records.length,'Assignment no longer available');
@@ -1051,16 +1201,11 @@ export async function handle(req: Request, pathStr: string): Promise<Response> {
     if (!h) throw new HttpError(404, 'not found');
     const u = await getUser(req);
     if (!u && route !== 'POST /api/login') throw new HttpError(401, 'login required');
-    let b: Body = {};
-    if (req.method === 'POST') {
-      need((req.headers.get('content-type') || '').startsWith('application/json'), 'json only');
-      const s = await req.text();
-      if (s.length > (['POST /api/goals','POST /api/tasks','POST /api/resources'].includes(route)?4200000:300000)) throw new HttpError(413, 'too big');
-      try { b = JSON.parse(s || '{}'); } catch { throw new HttpError(400, 'bad json'); }
-    }
+    const upload=['POST /api/goals','POST /api/tasks','POST /api/resources','POST /api/proposals','POST /api/tasks/submit'].includes(route);
+    const b=req.method==='POST'?await readBody(req,upload?4200000:route==='POST /api/login'?4096:300000):{};
     out = await h(req, res, u as SessionUser, b, url.searchParams); // null only for login, which ignores it
   } catch (e) {
-    if (!(e instanceof HttpError)) console.error(e);
+    if (!(e instanceof HttpError)) console.error("API request failed",route,(e as {code?:string}).code);
     const err = e as { code?: unknown; message?: string };
     const down = ['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', '57P01'].includes(String(err.code)) || /DATABASE_URL/.test(err.message || '');
     status = e instanceof HttpError ? e.code : down ? 503 : 500;

@@ -1,7 +1,8 @@
 'use client';
+import {ProposalQueue,PriorityBadge,PriorityField,SendOutput,levels} from './WorkReview';
 import {Resources,ResourceAdmin} from './Resources';
 import {AdminDesk,groups,names,paths} from './AdminDesk';
-import {Assignment,Reports,type Fields} from './DeskForms';
+import {Modal,Assignment,Reports,type Fields} from './DeskForms';
 import { useState, useEffect, useCallback, createContext, useContext, useRef } from 'react';
 import type { ChangeEvent, ComponentType, CSSProperties, FormEvent, ReactNode } from 'react';
 import type { Adjustment, DayRow, DbInfo, Goal, ItemKind, Leaves, Me, Meta, Notice, Notifications, Overview as OverviewData, Payslip as PayslipData, Performance as PerformanceData, Period, Place, Recurring, Report as ReportData, Summary, Task, TaskStatus, TodayRow, Trashed, UserInfo } from '../lib/types';
@@ -18,7 +19,7 @@ const idPrefix=(role:string)=>role==='manager'?'D2H-MGR-':role==='hr'?'D2H-HR-':
 const roleLabel = (role: Me['role'], hr = false) =>
   hr ? 'HR & Finance' : ({ admin: 'Administrator', manager: 'Manager', worker: 'Employee' })[role];
 
-const PRIO: Record<string, string> = { very_important: 'Very important', important: 'Important', less_important: 'Less important', optional: 'Optional' };
+const PRIO: Record<string,string> = levels;
 const label = (s: string) => ({ not_done: 'Changes requested', done: 'Completed', submitted: 'Pending review' } as Record<string,string>)[s] || PRIO[s] || String(s).replace('_', ' ');
 const Pill = ({ s }: { s: string }) => <span className={`pill ${s}`}>{label(s)}</span>;
 const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
@@ -267,9 +268,13 @@ function Account({ me }: ViewProps) {
   const save = async (e: FormEvent) => { e.preventDefault();
     if (f.password !== f.again) return setMsg({ bad: true, text: 'The two new passwords are different.' });
     try { await api('password', { old: f.old, password: f.password }); setF({ old: '', password: '', again: '' }); setMsg({ text: 'Password changed. Other devices were signed out.' }); } catch (x) { setMsg({ bad: true, text: msgOf(x) }); } };
-  const field = (k: keyof typeof f, l: string, auto: string) => <label className="f">{l}<input type="password" required minLength={k === 'old' ? 1 : 6} autoComplete={auto} value={f[k]} onChange={e => setF({ ...f, [k]: e.target.value })} /></label>;
+  const field = (k: keyof typeof f, l: string, auto: string) => <label className="f">{l}<input type="password" required minLength={k === 'old' ? 1 : 15} maxLength={k==='old'?undefined:128} autoComplete={auto} value={f[k]} onChange={e => setF({ ...f, [k]: e.target.value })} /></label>;
   return <div className="card slip"><h2>Change password</h2><p className="mute" style={{ marginTop: 0 }}>Signed in as <b>{me.username}</b> ({roleLabel(me.role, me.hr)}).</p>
-    <form className="fields" onSubmit={save}>{field('old', 'Current password', 'current-password')}{field('password', 'New password (6+)', 'new-password')}{field('again', 'New password again', 'new-password')}<button className="b">Change password</button></form>
+    <form className="fields" onSubmit={save}>{field('old', 'Current password', 'current-password')}{field('password', 'New password (15–128 characters)', 'new-password')}{field('again', 'New password again', 'new-password')}<button className="b">Change password</button></form>
+    <button type="button" className="b ghost sm" style={{marginTop:16}} onClick={async()=>{
+      try{await api('sessions/revoke',{});setMsg({bad:false,text:'All other sessions signed out.'})}
+      catch(e){setMsg({bad:true,text:msgOf(e)})}
+    }}>Sign out other devices</button>
     <p role="status" className={msg?.bad ? 'err' : 'mute'}>{msg?.text}</p></div>;
 }
 
@@ -346,6 +351,7 @@ function EmployeeDashboard({me,go}:{me:Me;go:(tab:string)=>void}){
       </button>)}
     </nav>
     <section className="card employeeList">
+      <button className="addResources" onClick={()=>go('My tasks')}>+ Propose a goal or task</button>
       <div className="head"><h2>{section==='Tasks'?'My tasks':section==='Goals'?'Goals in progress':'Active projects'}</h2>
         <button className="b ghost sm" onClick={()=>go(section==='Projects'?'Projects':'My tasks')}>View all →</button></div>
       {section==='Projects'&&(projects.length?projects.map(p=><article key={p.id}><b>{p.title}</b>
@@ -359,7 +365,7 @@ function EmployeeDashboard({me,go}:{me:Me;go:(tab:string)=>void}){
         {(showDone?submitted:open).length===0&&<p className="mute">{showDone?'No tasks awaiting review.':'You’re up to date.'}</p>}
         {(showDone?submitted:open).map(t=><article key={t.id}>
           <div className="mute">{[t.project,t.goal].filter(Boolean).join(' › ')}</div>
-          <div className="head"><h3>{t.title}</h3><Pill s={t.priority}/></div>
+          <div className="head"><h3>{t.title}</h3><PriorityBadge priority={t.priority}/></div>
           {t.instructions&&<div className="assignmentNote">{t.instructions}</div>}<Resources kind="task" item={t}/>
           {t.note&&<p>Review feedback · {t.note}</p>}
           <div className="row"><span className={t.due&&t.due<today&&!showDone?'lateText':'mute'}>{!t.due?'No deadline':t.due===today?'Due today':(t.due<today&&!showDone?'Overdue · ':'Due ')+t.due}</span>
@@ -436,6 +442,7 @@ function Dashboard({ me,meta,dname }: ViewProps) {
     ['Pending review', c('submitted'), 'vio', 'M9 11l3 3 8-8M20 12v7a2 2 0 01-2 2H6a2 2 0 01-2-2V7a2 2 0 012-2h9'], ['Changes requested', c('not_done'), 'bad', 'M12 8v5M12 17h.01M10.3 3.9L2.4 18a2 2 0 001.7 3h15.8a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z']];
   return <>
     <div className="hero"><h2>{greet}, {me.name.split(' ')[0]}</h2><p>{rows.filter(r=>r.check_in).length} of {rows.length} employees have checked in today · {c('submitted')} task{c('submitted') === 1 ? '' : 's'} waiting for review</p></div>
+    {me.hr&&<ProposalQueue review/>}
     <div className="card"><div className="head"><h2>{me.hr?'Company attendance':'Work locations'}</h2><span className="mute">Assigned locations</span></div>
       <div className="row"><strong>{meta.users.filter(u=>u.role!=='admin'&&!u.remote).length} in office</strong>
       <strong>{meta.users.filter(u=>u.remote).length} working from home</strong>{meta.users.filter(u=>u.remote).map(u=>u.name).join(', ')}</div></div>
@@ -484,7 +491,7 @@ function GoalList({ goals, canDelete, assign }: { goals: Goal[]; canDelete?: boo
   return goals.map(g => {
     const pct = g.total ? Math.round(g.done / g.total * 100) : 0, late = g.end_date < today && pct < 100;
     return <div className="goal" key={g.id}>
-      <div className="gh"><span>{g.project&&<div className="mute">{g.project}</div>}<b>{g.title}</b>{g.instructions&&<div className="assignmentNote">{g.instructions}</div>}<Resources kind="goal" item={g}/>{g.names.length>0&&<div className='mute'>{g.names.join(', ')}</div>} {late && <span className="pill absent">overdue</span>}<span className="mute"> · {g.dept} · {g.start_date} → {g.end_date}</span></span>
+      <div className="gh"><span>{g.project&&<div className="mute">{g.project}</div>}<b>{g.title}</b> <PriorityField kind="goal" item={g}/>{g.instructions&&<div className="assignmentNote">{g.instructions}</div>}<Resources kind="goal" item={g}/>{g.names.length>0&&<div className='mute'>{g.names.join(', ')}</div>} {late && <span className="pill absent">overdue</span>}<span className="mute"> · {g.dept} · {g.start_date} → {g.end_date}</span></span>
         <span className="row"><span className="mute mono">{g.done}/{g.total} done{g.submitted ? ` · ${g.submitted} to review` : ''}{g.not_done ? ` · ${g.not_done} require revision` : ''}</span>
           {assign&&g.project_id&&<button className="b ghost sm" onClick={()=>assign(g)}>+ Task</button>}{canDelete && <button className="icon-btn" aria-label={`Delete goal ${g.title}`} title="Delete goal" onClick={() => del('goal', g.id)}><Ico d={TRASH} /></button>}</span></div>
       <div className="bar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label={`${g.title} progress`}><i style={{ width: pct + '%' }} /></div>
@@ -503,7 +510,7 @@ function TaskTable({ list, review, mine, onChange }: { list: Task[]; review?: bo
       {list.map(t => <tr key={t.id}>
         <td>{t.title}{t.instructions&&<div className="assignmentNote">{t.instructions}</div>}<Resources kind="task" item={t}/>{t.note && <div className="mute">Note: {t.note}</div>}
           {t.has_proof && <a href={`/api/proof?id=${t.id}`} target="_blank" rel="noreferrer"><img className="thumb" style={{ marginTop: 6 }} alt={`Proof for ${t.title}`} src={`/api/proof?id=${t.id}`} /></a>}</td>
-        <td><Pill s={t.priority} /></td>
+        <td><PriorityField kind="task" item={t}/></td>
         <td>{t.dept}<div className='mute'>{[t.company,t.area,t.project].filter(Boolean).join(' · ')}</div>{t.goal && <div className="mute">{t.goal}</div>}</td><td><b>{t.assignee}</b>{t.team.length>1&&<div className='mute'>Team · {t.team.join(', ')}</div>}</td><td>{t.due || '—'}</td><td><Pill s={t.status} /></td>
         <td><div className="row">
           {review && t.status === 'submitted' && <>
@@ -511,7 +518,7 @@ function TaskTable({ list, review, mine, onChange }: { list: Task[]; review?: bo
             <button className="b bad sm" onClick={() => { const note = window.prompt('Describe the changes required. Your feedback will be shared with the employee.'); if (note !== null) run(() => api('tasks/review', { id: t.id, done: false, note })); }}>Request changes</button></>}
           {review && <button className="icon-btn" aria-label={`Delete task ${t.title}`} title="Delete task" onClick={() => del('task', t.id)}><Ico d={TRASH} /></button>}
           {mine && (t.status === 'open' || t.status === 'not_done') && <>
-            <button className="b ok sm" onClick={() => run(() => api('tasks/submit', { id: t.id }))}>Submit for review</button>
+            <SendOutput id={t.id} reload={onChange}/>
             <label className="b ghost sm" style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center' }}>Submit with photo<input type="file" accept="image/*" hidden onChange={withPhoto(t)} /></label></>}
         </div></td></tr>)}</tbody></table>
     <div className="err" role="alert">{err}</div></>;
@@ -529,7 +536,14 @@ function Work({ me, meta, dname }: ViewProps) {
   if (!tasks || !goals) return null;
   const reload = () => { loadT(); loadG(); loadR(); window.dispatchEvent(new Event('work-update')); };
   const worker = me.role === 'worker';
-  if (worker) return <><div className="card"><h2>Department goals</h2><GoalList goals={goals}/></div><div className="card"><h2>My tasks</h2><TaskTable list={tasks} mine onChange={reload} /></div></>;
+  if (worker) return <>
+    <div className="card"><div className="head"><h2>Propose work</h2>
+      <button className="b ghost sm" onClick={()=>assign({mode:'goal',propose:'yes'})}>+ Goal</button>
+      <button className="b sm" onClick={()=>assign({propose:'yes'})}>+ Task</button></div>
+      <span className="mute">New work needs approval from Admin or HR &amp; Finance.</span></div>
+    {assignment&&plans&&<Assignment initial={assignment} records={[]} meta={meta} projects={plans} goals={goals} close={()=>assign(null)} saved={()=>{assign(null);reload()}}/>}
+    <ProposalQueue/>
+    <div className="card"><h2>Department goals</h2><GoalList goals={goals}/></div><div className="card"><h2>My tasks</h2><TaskTable list={tasks} mine onChange={reload} /></div></>;
 
   const team=me.role==='admin'?meta:{...meta,users:meta.users.filter(u=>u.dept_id===me.dept_id)};
   const goalOpts = goals.filter(g=>me.role==='admin'||me.dept_id===g.dept_id);
@@ -556,7 +570,7 @@ function Work({ me, meta, dname }: ViewProps) {
       <button className="b" onClick={add('recurring', rf, setRErr, () => setRf({ ...rf, title: '', instructions:'' }))}>Add</button></div>
       <div className="err" role="alert">{rErr}</div>
       {rec && rec.length > 0 && <table><thead><tr><th>Task</th><th>Assignee</th><th>Priority</th><th>Repeats</th><th></th></tr></thead><tbody>
-        {rec.map(r => <tr key={r.id}><td>{r.title}<div className="mute">{goals.find(g=>g.id===r.goal_id)?.title}</div>{r.instructions&&<div className="assignmentNote">{r.instructions}</div>}</td><td>{r.assignee}</td><td><Pill s={r.priority} /></td>
+        {rec.map(r => <tr key={r.id}><td>{r.title}<div className="mute">{goals.find(g=>g.id===r.goal_id)?.title}</div>{r.instructions&&<div className="assignmentNote">{r.instructions}</div>}</td><td>{r.assignee}</td><td><PriorityBadge priority={r.priority} /></td>
           <td>{r.freq === 'daily' ? 'Every working day' : r.freq === 'weekly' ? `Every ${DAYS[r.dow ?? 0]}` : `Day ${r.dom} of each month`}</td>
           <td><button className="icon-btn" aria-label={`Delete repeating task ${r.title}`} title="Delete" onClick={() => del('recurring', r.id)}><Ico d={TRASH} /></button></td></tr>)}</tbody></table>}</div>
     <div className="tabs">{filters.map(x => <button key={x} className={`b ${x === filter ? '' : 'ghost'}`} onClick={() => setFilter(x)}>{label(x)} ({tasks.filter(t => t.status === x).length})</button>)}</div>
@@ -627,6 +641,28 @@ function History({ me, meta }: ViewProps) {
   </div>;
 }
 
+function ResetPassword({user}:{user:UserInfo}){
+  const [open,show]=useState(false),[busy,setBusy]=useState(false),[error,warn]=useState('');
+  return <>
+    <button className="icon-btn" aria-label={'Reset password for '+user.name} title="Reset password" onClick={()=>{warn('');show(true)}}><Ico d="M15 7a4 4 0 11-3.9 5L4 19v2h3v-2h2v-2h2l1.5-1.5A4 4 0 0115 7zM16 10h.01"/></button>
+    {open&&<Modal title={'Reset password for '+user.name} close={()=>show(false)}>
+      <form className="deskFields" onSubmit={async e=>{
+        e.preventDefault();const data=new FormData(e.currentTarget);
+        if(data.get('password')!==data.get('confirm'))return warn('Passwords do not match.');
+        setBusy(true);
+        try{await api('users/update',{id:user.id,password:data.get('password')});show(false);window.alert('Password reset. All sessions for this account were signed out.')}
+        catch(e){warn(msgOf(e))}finally{setBusy(false)}
+      }}>
+        <label className="wide">New password (15–128 characters)<input type="password" autoComplete="new-password" name="password" required minLength={15} maxLength={128}/></label>
+        <label className="wide">Confirm password<input type="password" autoComplete="new-password" name="confirm" required minLength={15} maxLength={128}/></label>
+        <span className="wide">This signs the employee out on all devices.</span>
+        {error&&<span role="alert" className="wide err">{error}</span>}
+        <button disabled={busy} className="b wide">Reset password</button>
+      </form>
+    </Modal>}
+  </>
+}
+
 // ---- Admin setup
 function UserRow({ u, me, meta, dname, onSaved }: Omit<ViewProps, 'refreshMeta'> & { u: UserInfo; onSaved: () => void }) {
   const del = useContext(Del);
@@ -643,7 +679,7 @@ function UserRow({ u, me, meta, dname, onSaved }: Omit<ViewProps, 'refreshMeta'>
       <td><input aria-label={`WhatsApp number for ${u.name}`} placeholder="919876543210" style={{ width: 140 }} value={f.phone} onChange={e => setF({ ...f, phone: e.target.value })} /></td>
       <td><input aria-label={`Joining date for ${u.name}`} type="date" title="Joining date (leave empty to keep)" value={f.created} onChange={e => setF({ ...f, created: e.target.value })} /></td>
       <td>{dirty && <button className="b sm" onClick={save}>Save</button>}<div className="err" role="alert">{err}</div></td></>}
-    <td>{u.id !== me.id && <button className="icon-btn" aria-label={`Reset password for ${u.name}`} title="Reset password" onClick={async () => { const p = window.prompt(`New password for ${u.name} (6 or more characters). They will be signed out.`); if (p) try { await api('users/update', { id: u.id, password: p }); window.alert(`Password changed for ${u.name}.`); } catch (e) { window.alert(msgOf(e)); } }}><Ico d="M15 7a4 4 0 11-3.9 5L4 19v2h3v-2h2v-2h2l1.5-1.5A4 4 0 0115 7zM16 10h.01" /></button>}{u.id !== me.id && <button className="icon-btn" aria-label={`Delete ${u.name}`} title="Delete employee" onClick={() => del('user', u.id, `Delete ${u.name}? Their attendance, tasks, leave and pay records are removed too. You can undo this right after.`)}><Ico d={TRASH} /></button>}</td></tr>;
+    <td>{u.id !== me.id && <ResetPassword user={u}/>}{u.id !== me.id && <button className="icon-btn" aria-label={`Delete ${u.name}`} title="Delete employee" onClick={() => del('user', u.id, `Delete ${u.name}? Their attendance, tasks, leave and pay records are removed too. You can undo this right after.`)}><Ico d={TRASH} /></button>}</td></tr>;
 }
 
 function Setup({ me, meta, dname, refreshMeta }: ViewProps) {
@@ -713,7 +749,7 @@ function Setup({ me, meta, dname, refreshMeta }: ViewProps) {
       }}>
       <label className="f">Full name<input required value={uf.name} onChange={e => setUf({ ...uf, name: e.target.value })} /></label>
       <label className="f">Employee ID<input required={uf.role==='admin'} autoComplete="off" placeholder={uf.role==='admin'?'Used to sign in':idPrefix(uf.role)+'… (auto)'} value={uf.username} onChange={e => setUf({ ...uf, username: e.target.value })} /></label>
-      <label className="f">Password<input required type="password" minLength={6} autoComplete="new-password" placeholder="6 or more characters" value={uf.password} onChange={e => setUf({ ...uf, password: e.target.value })} /></label>
+      <label className="f">Password<input required type="password" minLength={15} maxLength={128} autoComplete="new-password" placeholder="15–128 characters" value={uf.password} onChange={e => setUf({ ...uf, password: e.target.value })} /></label>
       <label className="f">Role<select value={uf.role} onChange={e => setUf({ ...uf, role: e.target.value })}><option value="worker">Employee</option><option value="manager">Manager</option><option value="hr">HR &amp; Finance</option><option value="admin">Administrator</option></select></label>
       {uf.role !== 'admin' && <label className="f">Department<select required disabled={!meta.departments.length} value={uf.dept_id} onChange={e => setUf({ ...uf, dept_id: e.target.value })}>
         <option value="">{meta.departments.length ? 'Choose…' : 'None yet'}</option>{meta.departments.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}</select></label>}
@@ -842,7 +878,7 @@ function Employees({me,meta,dname,refreshMeta}:ViewProps) {
         </select></label>}
         <label className="f">Full name<input name="name" required /></label>
         <label className="f">Department<select required name="dept_id">{meta.departments.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}</select></label>
-        <label className="f">Initial password<input type="password" autoComplete="new-password" name="password" minLength={6} required /></label>
+        <label className="f">Initial password (15–128 characters)<input type="password" autoComplete="new-password" name="password" minLength={15} maxLength={128} required /></label>
         <button className="b">Create account &amp; generate ID</button>
       </form>
       {!meta.departments.length && <p>Create a department in Setup first.</p>}
@@ -914,7 +950,7 @@ function Planner({kind,me,meta,dname}:ViewProps & {kind:Plan['kind']}) {
           {!posts&&<>{p.instructions&&<div className="assignmentNote">{p.instructions}</div>}
             <div className="projectCompletion"><progress aria-label="Project progress" value={p.task_done} max={p.task_total||1}/>{p.task_total?Math.round(100*p.task_done/p.task_total)+'% · '+p.task_done+'/'+p.task_total+' tasks':'No tasks yet'}</div>
             {edit&&!p.finished&&p.departments.includes(me.dept_id??-1)&&<button className="b sm" onClick={()=>assign({mode:"goal",project:String(p.id)})}>+ Goal</button>}</>}
-          {!posts&&(!linked.length?'No goals linked':linked.map(g=><div className="goalBranch" key={g.id}><b>{g.title}</b> · {g.done}/{g.total} tasks complete
+          {!posts&&(!linked.length?'No goals linked':linked.map(g=><div className="goalBranch" key={g.id}><b>{g.title}</b> <PriorityField kind="goal" item={g}/> · {g.done}/{g.total} tasks complete
             {g.instructions&&<div className="assignmentNote">{g.instructions}</div>}<Resources kind="goal" item={g}/>
             {edit&&!p.finished&&g.dept_id===me.dept_id&&<button className="b ghost sm" onClick={()=>assign({project:String(p.id),goal:String(g.id)})}>+ Task</button>}</div>))}</div>
           {edit&&(me.role==='admin'||p.dept_id===me.dept_id)&&<div className="row"><Remove kind="plan" id={p.id} name={p.title}/><button className="b ghost sm" onClick={()=>save('plans/status',{id:p.id,finished:!p.finished})}>{p.finished?'Reopen':posts?'Mark published':'Complete'}</button></div>}

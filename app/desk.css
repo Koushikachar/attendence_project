@@ -262,3 +262,53 @@
 .resourceList .resourceField{padding:5px 0;border-bottom:1px solid var(--line)}
 .resourceField button:hover,.addResources:hover{text-decoration:underline}
 @media(max-width:600px){.resourcePicker{padding:10px}.resourceList{width:100%}}
+
+.pill.urgent,.prioritySelect.urgent{background:#b91c39;color:white}
+.prioritySelect{max-width:100%;min-width:0;font-weight:600;font-size:14px}
+.requests article{padding:15px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.requests .head{margin:6px 0}
+.requests .head b{margin-right:auto}
+.requests small{color:var(--mute)}
+.requests form{margin-top:10px}
+.resourceField small{overflow-wrap:anywhere}
+.deskDialog{text-align:left;white-space:normal}
+
+/* Employee work priorities */
+.workPriority {
+  --light: 100 116 139;
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  flex:none;
+  vertical-align:middle;
+  margin-block:3px;
+  padding:4px 10px 4px 8px;
+  border-radius:999px;
+  border:1px solid rgb(var(--light) / .36);
+  background:linear-gradient(135deg,#fff,rgb(var(--light) / .17)) #fff;
+  box-shadow:0 2px 9px rgb(var(--light) / .19),inset 0 1px 1px #ffffff70;
+  color:#475569;
+  white-space:nowrap;
+  font-size:12px;
+  line-height:1.35;
+  font-weight:700;
+  letter-spacing:.015em;
+}
+.workPriority svg {filter:drop-shadow(0 0 3px rgb(var(--light) / .46))}
+.workPriority[data-level="urgent"] {
+  --light:244 43 88;
+  background:linear-gradient(115deg,#dc1644,#aa093c);
+  color:white;
+  box-shadow:0 2px 11px #f42b5859,inset 0 1px 1px #ffffff50;
+}
+.workPriority[data-level="very_important"] {--light:249 104 22;color:#9b3707}
+.workPriority[data-level="important"] {--light:240 175 12;color:#795000}
+.workPriority[data-level="less_important"] {--light:50 145 255;color:#1157a1}
+.employeeList article .head {flex-wrap:wrap;gap:4px 12px}
+.employeeList article h3 {min-width:0;overflow-wrap:anywhere}
+@media (prefers-reduced-motion:no-preference) {
+  .workPriority[data-level="urgent"] {animation:priorityGlow 2.4s ease-in-out infinite}
+  @keyframes priorityGlow {
+    50% {box-shadow:0 2px 16px #f42b5880,0 0 0 3px #f42b5817,inset 0 1px 1px #ffffff50}
+  }
+}

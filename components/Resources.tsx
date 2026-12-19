@@ -45,35 +45,39 @@ export function ResourcePicker({value,change}:{value:Draft;change:(d:Draft)=>voi
   {error&&<div className="err" role="alert">{error}</div>}
  </fieldset>
 }
-export function Resources({item,kind}:{item:{id:number;resources?:AssignmentResource[]};kind:'goal'|'task'}){
- const admin=useContext(ResourceAdmin);
+export function Resources({item,kind,proposal=false}:{proposal?:boolean;item:{id:number;canShare?:boolean;status?:string;resources?:AssignmentResource[]};kind:'goal'|'task'}){
+ const admin=useContext(ResourceAdmin)&&!proposal;
+ const canShare=!proposal&&item.canShare&&(kind==='goal'||item.status==='open'||item.status==='not_done');
+ const [output,setOutput]=useState(false);
  const [editing,edit]=useState(false),[draft,change]=useState(emptyDraft);
  const [busy,setBusy]=useState(false),[error,warn]=useState('');
- if(!admin&&!item.resources?.length)return null;
+ if(!admin&&!canShare&&!item.resources?.length)return null;
  async function save(remove?:number){
    if(remove&&!confirm('Remove this resource for all assignees?'))return;
    setBusy(true);warn('');
    try{
-     await api('resources',{kind,id:item.id,remove,resources:remove?[]:await prepareResources(draft)});
+     await api('resources',{kind,id:item.id,remove,output,resources:remove?[]:await prepareResources(draft)});
      edit(false);change(emptyDraft);window.dispatchEvent(new Event('work-update'));
    }catch(e){warn(msgOf(e))}finally{setBusy(false)}
  }
  return <div className="resourceList">
   {item.resources?.map(r=>{
-    const src='/api/attachment?id='+r.id;
+    const src='/api/attachment?id='+r.id+(proposal?'&proposal='+item.id:'');
     const image=r.mime?.startsWith('image/');
     return <div key={r.id} className="resourceField">
+      {r.author&&<small>{r.output?'Output':'Reference'} · {r.author}</small>}
       {image&&<a href={src+'&preview=1'} target="_blank" rel="noreferrer"><img loading="lazy" alt={'Preview '+r.name} src={src+'&preview=1'}/></a>}
       {r.url?<a href={r.url} target="_blank" rel="noopener noreferrer" title={r.url}>{r.name} ↗</a>:
         <a href={src} download={r.name}>{r.name} ↓ <small>{size(r.size)}</small></a>}
       {admin&&<button type="button" aria-label={'Remove '+r.name} disabled={busy} onClick={()=>save(r.id)}>×</button>}
     </div>
   })}
-  {admin&&(editing?<form onSubmit={e=>{e.preventDefault();void save()}}>
-    <ResourcePicker value={draft} change={change}/>
+  {(admin||canShare)&&(editing?<form onSubmit={e=>{e.preventDefault();void save()}}>
+    <b>{output?'Add output':'Share resources'}</b><ResourcePicker value={draft} change={change}/>
     <div className="row"><button className="b sm" disabled={busy}>Share & notify</button>
     <button type="button" className="b ghost sm" onClick={()=>{edit(false);warn('');change(emptyDraft)}}>Cancel</button></div>
-  </form>:<button type="button" className="addResources" onClick={()=>edit(true)}>+ Add resources</button>)}
+  </form>:<div className="row"><button type="button" className="addResources" onClick={()=>{setOutput(false);edit(true)}}>+ Add resources</button>
+    {canShare&&kind==='goal'&&<button type="button" className="addResources" onClick={()=>{setOutput(true);edit(true)}}>+ Add output</button>}</div>)}
   {error&&<div role="alert" className="err">{error}</div>}
  </div>
 }

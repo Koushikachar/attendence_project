@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS departments(id SERIAL PRIMARY KEY, name TEXT UNIQUE N
 CREATE TABLE IF NOT EXISTS users(id SERIAL PRIMARY KEY, name TEXT NOT NULL, username TEXT UNIQUE NOT NULL,
   pass TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN('admin','manager','worker')),
   dept_id INTEGER REFERENCES departments(id), salary DOUBLE PRECISION NOT NULL DEFAULT 0, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sign_in_limits (
+ bucket TEXT PRIMARY KEY, attempts INTEGER NOT NULL, expires BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sign_in_expiry ON sign_in_limits(expires);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), exp DOUBLE PRECISION NOT NULL, seen DOUBLE PRECISION NOT NULL);
 CREATE TABLE IF NOT EXISTS attendance(user_id INTEGER NOT NULL REFERENCES users(id), date TEXT NOT NULL,
   check_in TEXT, check_out TEXT, selfie BYTEA, leave TEXT, PRIMARY KEY(user_id,date));
@@ -83,6 +87,21 @@ CREATE TABLE IF NOT EXISTS assignment_resources(
  goal_id INTEGER REFERENCES goals(id) ON DELETE CASCADE,
  group_key TEXT NOT NULL, name TEXT NOT NULL, url TEXT, mime TEXT, payload TEXT, size INTEGER NOT NULL,
  CHECK ((task_id IS NULL) <> (goal_id IS NULL)));
+ALTER TABLE goals ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT 'important';
+DO $$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='tasks'::regclass AND conname='tasks_priority_levels') THEN
+   ALTER TABLE tasks DROP CONSTRAINT IF EXISTS tasks_priority_check;
+   ALTER TABLE tasks ADD CONSTRAINT tasks_priority_levels CHECK(priority IN ('urgent','very_important','important','less_important','optional'));
+ END IF;
+END $$;
+ALTER TABLE assignment_resources ADD COLUMN IF NOT EXISTS output BOOLEAN NOT NULL DEFAULT false,
+ ADD COLUMN IF NOT EXISTS contributor INTEGER REFERENCES users(id) ON DELETE SET NULL;
+CREATE TABLE IF NOT EXISTS work_proposals(
+ id SERIAL PRIMARY KEY, author INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ kind TEXT NOT NULL CHECK(kind IN ('task','goal')), parent INTEGER NOT NULL,
+ title TEXT NOT NULL, instructions TEXT NOT NULL, start_date TEXT, due TEXT, files JSONB NOT NULL DEFAULT '[]',
+ status TEXT NOT NULL DEFAULT 'pending', reviewer INTEGER REFERENCES users(id) ON DELETE SET NULL,
+ priority TEXT, feedback TEXT, created_at TIMESTAMPTZ DEFAULT now());
 CREATE INDEX IF NOT EXISTS resource_task_idx ON assignment_resources(task_id);
 CREATE INDEX IF NOT EXISTS resource_goal_idx ON assignment_resources(goal_id);
 CREATE INDEX IF NOT EXISTS resource_group_idx ON assignment_resources(group_key);
@@ -117,9 +136,11 @@ async function init() {
   const defaults = { strict_checkin: '1', pf_pct: '0', esi_pct: '0', prof_tax: '0', leave_allowance: '18', tds_pct: '0', in_from: '09:00', in_to: '10:00', out_from: '18:00', out_to: '19:00', ot_mult: '1.5', std_hours: '8', office_ips: '', office_lat: '', office_lng: '', office_radius: '100', office_secret: crypto.randomBytes(16).toString('hex') };
   for (const [k, v] of Object.entries(defaults)) await c.query('INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO NOTHING', [k, v]);
   if (!(await c.query('SELECT 1 FROM users LIMIT 1')).rows.length) {
-    const pw = process.env.ADMIN_PASSWORD || crypto.randomBytes(6).toString('hex');
+    if(process.env.VERCEL&&!process.env.ADMIN_PASSWORD)throw Error('Configure ADMIN_PASSWORD before initial setup');
+    const pw = process.env.ADMIN_PASSWORD || crypto.randomBytes(16).toString('hex');
+    if(pw.trim().length<15||pw.length>128)throw Error('Choose an initial admin password of 15 to 128 characters');
     await c.query("INSERT INTO users(name,username,pass,role,created) VALUES('Admin','admin',$1,'admin',$2)", [hash(pw), ymd(new Date())]);
-    console.log(`\nFIRST RUN - login: admin / ${pw}   (shown once)\n`);
+    if(!process.env.ADMIN_PASSWORD)console.log(`\nFIRST RUN - login: admin / ${pw}   (shown once)\n`);
   }
   return c;
 }

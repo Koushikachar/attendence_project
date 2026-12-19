@@ -105,6 +105,7 @@ export function Assignment({meta,goals,close,saved,records,projects,initial}:{me
  const [draft,change]=useState(emptyDraft);
  const available=projects.filter(p=>p.kind==='project'&&!p.finished&&(!initial.business||p.details?.business===initial.business)&&(!initial.vertical||p.details?.vertical===initial.vertical)&&(!initial.project||p.id===+initial.project));
  const eligible=goals.filter(g=>available.some(p=>p.id===g.project_id)&&(!initial.goal||g.id===+initial.goal));
+ const proposing=initial.propose==='yes';
  const creating=initial.mode==='goal'||!eligible.length;
  const parents=creating?available:eligible;
  const [choice,choose]=useState('');
@@ -118,11 +119,11 @@ export function Assignment({meta,goals,close,saved,records,projects,initial}:{me
    const data=new FormData(ev.currentTarget);
    setBusy(true);
    try{
-     await api(creating?'goals':'tasks',{...Object.fromEntries(data),resources:await prepareResources(draft),[creating?'project_id':'goal_id']:parent.id,members:data.getAll('members').map(Number)});
+     await api(proposing?'proposals':creating?'goals':'tasks',{...Object.fromEntries(data),kind:creating?'goal':'task',resources:await prepareResources(draft),[creating?'project_id':'goal_id']:parent.id,members:data.getAll('members').map(Number)});
      saved(creating);
    }catch(e){warn(msgOf(e))}finally{setBusy(false)}
  }
- return <Modal title={creating?'Add goal':'Assign task'} close={close}>
+ return <Modal title={proposing?(creating?'Propose a goal':'Propose a task'):creating?'Add goal':'Assign task'} close={close}>
   {!available.length?<p>Create or reopen a project in this work area before adding goals and tasks.</p>:
    <form className="deskFields" onSubmit={submit}>
     {creating&&initial.mode!=='goal'&&<div className="wide">Create the first goal for this project before assigning tasks.</div>}
@@ -135,15 +136,17 @@ export function Assignment({meta,goals,close,saved,records,projects,initial}:{me
     <label className="wide">{creating?'Goal':'Task'} title<input required autoFocus name="title" maxLength={240}/></label>
     {creating?<><label>Start date<input required type="date" name="start_date" defaultValue={today()}/></label>
       <label>Finish by<input required type="date" name="end_date" key={project?.id} defaultValue={project?.due&&project.due>=today()?project.due:''}/></label></>:
-     <><label>Priority<select name="priority" defaultValue="important"><option value="very_important">Urgent</option><option value="important">Important</option><option value="less_important">Low</option><option value="optional">Optional</option></select></label>
+     <>
      <label>Due date<input type="date" name="due" key={goal?.id} defaultValue={goal?.end_date||''}/></label></>}
+    {proposing?<p className="wide mute">Assigned to you after Admin or HR &amp; Finance approval. The reviewer sets the priority.</p>:<>
+    <label>Priority<select name="priority" defaultValue="important"><option value="urgent">Urgent</option><option value="very_important">Very important</option><option value="important">Important</option><option value="less_important">Less important</option><option value="optional">Optional</option></select></label>
     <fieldset className="members wide"><legend>Assign to employees</legend>
      {meta.users.filter(u=>u.role!=='admin').map(u=><label key={u.id}><input type="checkbox" name="members" value={u.id}/>{u.name} · {records.find(p=>p.kind==="Team profile"&&p.fields.link===String(u.id))?.fields.job||meta.departments.find(d=>d.id===u.dept_id)?.name}</label>)}
-    </fieldset>
+    </fieldset></>}
     <label className="wide">Assignment notes (optional)<textarea name="instructions" rows={3} maxLength={3000} placeholder="Key details, links or instructions for the team"/></label>
     <ResourcePicker value={draft} change={change}/>
     {error&&<div role="alert" className="err wide">{error}</div>}
-    <div className="deskActions wide"><button className="b ghost" type="button" onClick={close}>Cancel</button><button disabled={busy} className="b">{busy?'Saving…':creating?'Save goal':'Assign task'}</button></div>
+    <div className="deskActions wide"><button className="b ghost" type="button" onClick={close}>Cancel</button><button disabled={busy} className="b">{busy?'Saving…':proposing?'Send for approval':creating?'Save goal':'Assign task'}</button></div>
    </form>}
  </Modal>
 }

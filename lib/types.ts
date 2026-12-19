@@ -1,6 +1,6 @@
 // Shapes shared by the server (lib/api.ts) and the screens (components/App.tsx).
 export type Role = 'admin' | 'manager' | 'worker';
-export type Priority = 'very_important' | 'important' | 'less_important' | 'optional';
+export type Priority = 'urgent' | 'very_important' | 'important' | 'less_important' | 'optional';
 export type TaskStatus = 'open' | 'submitted' | 'done' | 'not_done';
 export type DayStatus = 'present' | 'half' | 'leave' | 'absent' | 'pending';
 export type Decision = 'pending' | 'approved' | 'rejected';
@@ -39,9 +39,9 @@ export interface Overview { period: Period; from: string; to: string; rows: Over
 export interface PerformanceRow { id: number; name: string; dept_id: number | null; att: number | null; tasks: number | null; task_total: number; task_done: number; score: number | null; rank: number | null }
 export interface Performance { from: string; to: string; rows: PerformanceRow[] }
 
-export interface AssignmentResource {id:number;name:string;url:string|null;mime:string|null;size:number}
-export interface Goal { resources?:AssignmentResource[]; project:string|null; instructions:string; names:string[]; project_id: number | null; id: number; dept_id: number; title: string; start_date: string; end_date: string; dept: string; total: number; done: number; submitted: number; not_done: number }
-export interface Task { resources?:AssignmentResource[]; instructions:string; project_id:number|null; business_id:number|null; vertical_id:number|null; company:string|null; area:string|null; project:string|null; team:string[]; id: number; dept_id: number; goal_id: number | null; title: string; assignee_id: number; priority: Priority; due: string | null; status: TaskStatus; note: string | null; updated: string | null; has_proof: boolean; assignee: string; dept: string; goal: string | null }
+export interface AssignmentResource {output?:boolean;author?:string;id:number;name:string;url:string|null;mime:string|null;size:number}
+export interface Goal { priority:Priority;canShare?:boolean; resources?:AssignmentResource[]; project:string|null; instructions:string; names:string[]; project_id: number | null; id: number; dept_id: number; title: string; start_date: string; end_date: string; dept: string; total: number; done: number; submitted: number; not_done: number }
+export interface Task { canShare?:boolean; resources?:AssignmentResource[]; instructions:string; project_id:number|null; business_id:number|null; vertical_id:number|null; company:string|null; area:string|null; project:string|null; team:string[]; id: number; dept_id: number; goal_id: number | null; title: string; assignee_id: number; priority: Priority; due: string | null; status: TaskStatus; note: string | null; updated: string | null; has_proof: boolean; assignee: string; dept: string; goal: string | null }
 export interface Recurring { goal_id:number|null; instructions:string; id: number; dept_id: number; title: string; assignee_id: number; priority: Priority; freq: Freq; dow: number | null; dom: number | null; created_by: number | null; assignee: string; dept: string }
 
 export interface LeaveRequest { id: number; user_id: number; person: string; dept_id: number | null; from_date: string; to_date: string; days: number; type: 'paid' | 'unpaid'; reason: string | null; status: Decision | 'cancelled'; used: number }

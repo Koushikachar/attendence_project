@@ -1,4 +1,5 @@
 'use client';
+import {PriorityField,ProposalQueue,type Proposal} from './WorkReview';
 import {Resources} from './Resources';
 import {Companies,Profiles} from './Portfolio';
 import {useState,useEffect} from 'react';
@@ -45,6 +46,7 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
  const [records,refresh,error]=useData<Entry[]>('workspace');
  const [tasks,reloadTasks,taskError]=useData<Task[]>('tasks');
  const [plans,reloadPlans,projectError]=useData<Project[]>('plans');
+ const [proposals]=useData<Proposal[]>('proposals');
  const [goals,reloadGoals]=useData<Goal[]>('goals');
  const refreshProgress=async()=>{await Promise.all([reloadTasks(),reloadGoals(),reloadPlans()])};
  const [attendance]=useData<TodayRow[]>('today');
@@ -146,7 +148,7 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
      ['Team attendance',attended+' / '+team.length,'Today','Checked in today'],
      ['Active projects',projects.filter(p=>!p.finished&&(!p.details?.status||['Active','Completed'].includes(p.details.status))).length,'Projects & roadmap','View roadmap'],
      ['Task completion',progress+'%','Task management',closed+' of '+work.length+' complete'],
-     ['Needs approval',pending.length+approvals.length+absences.length,'Approvals','Review requests']
+     ['Needs approval',pending.length+approvals.length+absences.length+(proposals?.filter(p=>p.status==='pending').length||0),'Approvals','Review requests']
     ] as const).map(([label,value,link,help],i)=><button key={label} onClick={()=>go(link)}><span>{label}</span><i>{['◷','▤','✓','◇'][i]}</i><b>{value}</b><small>{help} ↗</small></button>)}</div>
    <Companies ctx={ctx} compact/>
    <div className="deskSplit"><section className="panel"><div className="deskHeading"><h2>Team activity</h2>{quick('Employees','Team')}</div>
@@ -175,14 +177,14 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
    const children=work.filter(t=>t.goal_id===g.id);
    return <div className="goalBranch" key={g.id}>
     <div className="deskHeading">
-      <div className="grow">{!nested&&<small>{g.project||'Unlinked goal'}</small>}<strong>{g.title}</strong>
+      <div className="grow">{!nested&&<small>{g.project||'Unlinked goal'}</small>}<strong>{g.title}</strong><PriorityField item={g} kind="goal"/>
         <small>{[g.names.join(', '),dateLabel(g.end_date),g.done+'/'+g.total+' complete'].filter(Boolean).join(' · ')}</small>
       </div>
       {active&&<button className="b ghost sm" onClick={()=>setAssign({project:String(g.project_id),goal:String(g.id)})}>+ Task</button>}
     </div>
     {g.instructions&&<div className="assignmentNote">{g.instructions}</div>}<Resources kind="goal" item={g}/>
     {children.length>0&&<details><summary>Tasks ({children.length})</summary>
-     {children.map(t=><div key={t.id} className="deskRow"><div className="grow">{t.title}<small>{t.assignee} · {t.status.replace('_',' ')}</small>{t.instructions&&<div className="assignmentNote">{t.instructions}</div>}<Resources kind="task" item={t}/></div></div>)}
+     {children.map(t=><div key={t.id} className="deskRow"><div className="grow">{t.title} <PriorityField item={t} kind="task"/><small>{t.assignee} · {t.status.replace('_',' ')}</small>{t.instructions&&<div className="assignmentNote">{t.instructions}</div>}<Resources kind="task" item={t}/></div></div>)}
     </details>}
    </div>
  }
@@ -218,7 +220,7 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
   return <section className="panel"><div className="deskHeading"><h2>{roadmap?'Projects · '+current.length:'Tasks · '+rows.length}</h2>
    <button className="b" onClick={()=>roadmap?add('Project'):setAssign({business,vertical,project})}>{roadmap?'+ Project':'+ Task'}</button></div>{controls}
    {layout==='List'?roadmap?current.length?current.sort(compare).map(projectRow):<p>No matching projects.</p>:table(rows.sort(compare),refreshProgress):
-    <div className="board">{options.filter(s=>!status||status===s).map(s=><section key={s}><h3>{s==='not_done'?'Changes requested':s}</h3>{roadmap?current.filter(p=>toProject(p).status===s).sort(compare).map(projectRow):rows.filter(t=>t.status===s).sort(compare).map(t=><article key={t.id}><strong>{t.title}</strong>{t.instructions&&<div className="assignmentNote">{t.instructions}</div>}<Resources kind="task" item={t}/><small>{t.assignee} · {t.due||'No deadline'}</small>{t.status==='submitted'&&quick('Approvals','Review')}</article>)}</section>)}</div>}
+    <div className="board">{options.filter(s=>!status||status===s).map(s=><section key={s}><h3>{s==='not_done'?'Changes requested':s}</h3>{roadmap?current.filter(p=>toProject(p).status===s).sort(compare).map(projectRow):rows.filter(t=>t.status===s).sort(compare).map(t=><article key={t.id}><strong>{t.title}</strong><PriorityField item={t} kind="task"/>{t.instructions&&<div className="assignmentNote">{t.instructions}</div>}<Resources kind="task" item={t}/><small>{t.assignee} · {t.due||'No deadline'}</small>{t.status==='submitted'&&quick('Approvals','Review')}</article>)}</section>)}</div>}
   </section>
  }
  function calendar(){
@@ -255,7 +257,7 @@ export function AdminDesk({me,meta,page,go,children,tools,table,remove}:Props){
    case 'Daily reports':return <Reports me={me} meta={meta}/>;
    case 'Meetings':return <>{dateTools}{panel('Meeting schedule',['Meeting'],true)}{panel('All meetings',['Meeting'])}</>;
    case 'SOP library':return panel('Standard operating procedures',['Procedure']);
-   case 'Approvals':return <>{panel('Approval requests',['Approval'])}<section className="panel"><div className="deskHeading"><h2>Leave requests · {absences.length}</h2>{quick('Leave','Manage leave')}</div>{absences.map(l=><p key={l.id}>{l.person} · {l.from_date} – {l.to_date}</p>)}</section><section className="panel"><h2>Task reviews · {pending.length}</h2>{table(pending,refreshProgress)}</section></>;
+   case 'Approvals':return <><ProposalQueue review/>{panel('Approval requests',['Approval'])}<section className="panel"><div className="deskHeading"><h2>Leave requests · {absences.length}</h2>{quick('Leave','Manage leave')}</div>{absences.map(l=><p key={l.id}>{l.person} · {l.from_date} – {l.to_date}</p>)}</section><section className="panel"><h2>Task reviews · {pending.length}</h2>{table(pending,refreshProgress)}</section></>;
    case 'Task management':return management(false);
    case 'Projects & roadmap':return management(true);
    case 'Goals & OKRs':return <><section className="panel"><div className="deskHeading"><h2>Project goals</h2>{quick('Goals & tasks','Manage goals')}<button className="b" onClick={()=>setAssign({business,vertical,mode:'goal'})}>+ Goal</button></div>{goals?.filter(g=>!business||matchProject(g.project_id)).map(g=>goalRow(g))}</section>{panel('Objectives & key results',['Objective'])}</>;
