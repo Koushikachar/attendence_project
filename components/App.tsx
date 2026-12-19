@@ -17,7 +17,7 @@ const Del = createContext<(kind: ItemKind, id: number, warn?: string) => void>((
 import {api,useData,msgOf} from './client';
 const idPrefix=(role:string)=>role==='manager'?'D2H-MGR-':role==='hr'?'D2H-HR-':'D2H-';
 const roleLabel = (role: Me['role'], hr = false) =>
-  hr ? 'HR & Finance' : ({ admin: 'Administrator', manager: 'Manager', worker: 'Employee' })[role];
+  hr ? 'HR attendance' : ({ admin: 'Administrator', manager: 'Manager (employee access)', worker: 'Employee' })[role];
 
 const PRIO: Record<string,string> = levels;
 const label = (s: string) => ({ not_done: 'Changes requested', done: 'Completed', submitted: 'Pending review' } as Record<string,string>)[s] || PRIO[s] || String(s).replace('_', ' ');
@@ -74,22 +74,12 @@ export default function App() {
   if (me === undefined) return <div className="startup" role="status">Opening Employee Management System…</div>;
   if (me === null) return <Login onDone={boot} />;
 
-  const tabs = me.role === 'worker' ? ['Today', 'My tasks', 'Leave', 'My report', 'Payslip', 'History']
-    : me.role === 'manager' ? ['Dashboard', 'Today', 'Goals & tasks', 'Leave', 'Performance', 'Report', 'History']
-    : ['Dashboard', 'Today', 'Goals & tasks', 'Leave', 'Performance', 'Report', 'Payslip', 'History', 'Setup'];
-  tabs.push('Register');
-  tabs.splice(2,0,'Projects');
-  if(me.marketing) tabs.splice(me.role==='admin'?4:1,0,'Content calendar');
-  if(me.finance) tabs.splice(2,0,'Employees','Accounts & GST');
-  if(me.role==='manager') tabs.push('Payslip');
-  if(me.technology) tabs.unshift('Tech overview');
-  if(me.role==='worker'){
-    const primary=['Dashboard','Today','Projects','My tasks'];
-    tabs.splice(0,tabs.length,...primary,...tabs.filter(t=>!primary.includes(t)));
-  }
   const isAdmin=me.role==='admin';
-  if(isAdmin) tabs.splice(0,tabs.length,...Object.values(groups).flat());
-  else tabs.push('Daily reports');
+  const tabs = isAdmin ? Object.values(groups).flat() : me.hr
+    ? ['Today','Register','Report','History']
+    : ['Dashboard','Today','Projects','My tasks',
+       ...(me.technology?['Tech overview']:[]),...(me.marketing?['Content calendar']:[]),
+       'Leave','My report','Payslip','History','Register','Daily reports'];
   const cur = tab && (tab === 'Account' || (isAdmin&&tab==='Goals & tasks') || tabs.includes(tab)) ? tab : tabs[0];
   const dname = (id: number | null) => meta.departments.find(d => d.id === id)?.name || '';
   const ctx: ViewProps = { me, meta, dname, refreshMeta };
@@ -129,7 +119,7 @@ export default function App() {
       <nav aria-label="Sections" className={more ? 'open' : ''}>
         {isAdmin&&<div className="deskGroups">{Object.entries(groups).map(([label,items])=><section key={label}><h3>{label}</h3>{items.map(navBtn)}</section>)}</div>}
         {tabs.slice(0, 4).map(navBtn)}
-        <button className={`more ${tabs.indexOf(cur) > 3 ? 'on' : ''}`} aria-expanded={more} onClick={() => setMore(!more)}><Ico d="M5 12h.01M12 12h.01M19 12h.01" />More</button>
+        {tabs.length>4&&<button className={`more ${tabs.indexOf(cur) > 3 ? 'on' : ''}`} aria-expanded={more} onClick={() => setMore(!more)}><Ico d="M5 12h.01M12 12h.01M19 12h.01" />More</button>}
         {tabs.slice(4).map(navBtn)}</nav>
       {more && <div className="scrim" onClick={() => setMore(false)} />}
       <div className="me"><button className="who" title="My account" aria-label="My account" onClick={() => setTab('Account')}><span className="avatar" aria-hidden="true" style={{ '--av': `hsl(${[...me.name].reduce((a, ch) => a + ch.charCodeAt(0) * 7, 0) % 360} 62% 46%)` } as CSSProperties}>{me.name.slice(0, 1).toUpperCase()}</span><div><b>{me.name}</b><span>{roleLabel(me.role, me.hr)}</span></div></button>
@@ -141,9 +131,9 @@ export default function App() {
         table={(rows,reload)=><TaskTable list={rows} review onChange={reload}/>}
         tools={<><div className="undo noprint">{!!hist.undo.length&&<button className="b ghost sm" onClick={undo}>Undo</button>}{!!hist.redo.length&&<button className="b ghost sm" onClick={redo}>Redo</button>}</div><Bell/></>}>
         {renderView}</AdminDesk></ResourceAdmin.Provider></Del.Provider>:<>
-      <div className="top"><h1>{cur==='Dashboard'?(me.role==='worker'?'My dashboard':me.hr?'HR & Finance dashboard':me.role==='admin'?'Administrator dashboard':'Team dashboard'):cur}</h1><time>{new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}</time>
-        {(me.role !== 'worker'||me.marketing) && <div className="undo noprint"><button className="b ghost sm" disabled={!hist.undo.length} onClick={undo} title="Undo (Ctrl+Z)" aria-label="Undo"><Ico d="M9 14L4 9l5-5M4 9h10.5a5.5 5.5 0 010 11H11" /></button>
-          <button className="b ghost sm" disabled={!hist.redo.length} onClick={redo} title="Redo (Ctrl+Y)" aria-label="Redo"><Ico d="M15 14l5-5-5-5M20 9H9.5a5.5 5.5 0 000 11H13" /></button></div>}<Bell /></div>
+      <div className="top"><h1>{cur==='Dashboard'?'My dashboard':me.hr&&cur==='Today'?'Attendance':cur}</h1><time>{new Date().toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' })}</time>
+        {me.marketing && <div className="undo noprint"><button className="b ghost sm" disabled={!hist.undo.length} onClick={undo} title="Undo (Ctrl+Z)" aria-label="Undo"><Ico d="M9 14L4 9l5-5M4 9h10.5a5.5 5.5 0 010 11H11" /></button>
+          <button className="b ghost sm" disabled={!hist.redo.length} onClick={redo} title="Redo (Ctrl+Y)" aria-label="Redo"><Ico d="M15 14l5-5-5-5M20 9H9.5a5.5 5.5 0 000 11H13" /></button></div>}{!me.hr&&<Bell />}</div>
       <Del.Provider value={del}>{renderView}</Del.Provider></>}
       {toast && <div className="toast noprint" role="status"><span>{toast.text}</span>{toast.btn && <button className="b sm" onClick={toast.btn === 'Undo' ? undo : redo}>{toast.btn}</button>}
         <button className="x" aria-label="Close" onClick={() => setToast(null)}>×</button></div>}
@@ -171,7 +161,7 @@ function Login({ onDone }: { onDone: () => void }) {
       <button type="button" aria-label={visible?'Hide password':'Show password'} onClick={()=>show(!visible)}><Ico d={visible?'M3 3l18 18M2 12Q12 -3 22 12Q12 27 2 12':'M2 12Q12 -3 22 12Q12 27 2 12M15 12a3 3 0 11-6 0 3 3 0 016 0'}/></button></span></div>
       <button className="b enter" disabled={busy}>{busy?'Signing in…':'Sign in'}<Ico d="M4 12h16m-6-6 6 6-6 6"/></button>
       {err&&<div className="err" role="alert">{err}</div>}
-      <small>Need access? Contact your HR team or admin.</small>
+      <small>Need access? Contact your administrator.</small>
     </form></section>
   </div>;
 }
@@ -414,7 +404,7 @@ function Today({ me, dname }: ViewProps) {
       {(mine?.in_loc || mine?.out_loc) && <div className="row" style={{ marginTop: 10 }}><Loc l={mine.in_loc} label="Check-in place" /><Loc l={mine.out_loc} label="Check-out place" /></div>}
       <p className="mute" style={{ margin: '10px 0 0' }}><b>Full day</b> · check in {me.config.in_from}–{me.config.in_to} and check out {me.config.out_from}–{me.config.out_to} (later = overtime). Checking in after {me.config.in_to}, or leaving before {me.config.out_from} without approval = half day.</p>
       <div className="err" role="alert">{err}</div></div>}
-    <Notices me={me} />
+    {!me.hr&&<Notices me={me} />}
     {me.role !== 'worker' && rows.some(r => r.early?.status === 'pending' && r.id !== me.id) && <div className="card"><h2>Early departure requests</h2><table><tbody>
       {rows.filter(r => r.early?.status === 'pending' && r.id !== me.id).map(r => <tr key={r.id}><td>{r.name}</td><td>{r.early?.reason}</td><td className="mono">in {r.check_in}</td>
         <td><div className="row"><button className="b ok sm" onClick={async () => { await api('early/decide', { user_id: r.id, approve: true }); load(); }}>Approve (full day)</button>
@@ -423,7 +413,7 @@ function Today({ me, dname }: ViewProps) {
       <table><thead><tr><th>Name</th><th>Department</th><th>In</th><th>Out</th><th>Location</th><th>Photo</th><th>Status</th><th>Online</th><th></th></tr></thead><tbody>
         {rows.map(r => <tr key={r.id}><td>{r.name}</td><td>{dname(r.dept_id)}</td><td className="mono">{r.check_in || '—'}</td><td className="mono">{r.check_out || '—'}</td>
           <td><div className="locs"><Loc l={r.in_loc} label="In" /><Loc l={r.out_loc} label="Out" />{!r.in_loc && !r.out_loc && <span className="mute">—</span>}</div></td>
-          <td>{r.selfie ? <><a href={`/api/selfie?user=${r.id}&date=${r.date}`} target="_blank" rel="noreferrer"><img className="thumb" alt={`${r.name} selfie`} src={`/api/selfie?user=${r.id}&date=${r.date}`} /></a>{me.finance&&<RemoveSelfie uid={r.id} date={r.date} name={r.name} reload={load}/>}</> : <span className="mute">—</span>}</td>
+          <td>{r.selfie ? <><a href={`/api/selfie?user=${r.id}&date=${r.date}`} target="_blank" rel="noreferrer"><img className="thumb" alt={`${r.name} selfie`} src={`/api/selfie?user=${r.id}&date=${r.date}`} /></a>{(me.hr||me.role==='admin')&&<RemoveSelfie uid={r.id} date={r.date} name={r.name} reload={load}/>}</> : <span className="mute">—</span>}</td>
           <td><Pill s={r.status} />{r.early && <div className="mute" style={{ fontSize: 12 }}>leave early: {r.early.status}</div>}</td><td>{r.online ? <span className="pill present">online</span> : <span className="mute">offline</span>}</td>
           <td>{r.phone && (r.status === 'absent' || r.status === 'pending') ? <a className="b ghost sm" href={wa(r)} target="_blank" rel="noreferrer">Remind on WhatsApp</a> : null}</td></tr>)}
         {!rows.length && <tr><td colSpan={9} className="mute">No employees found</td></tr>}</tbody></table></div>}
@@ -442,7 +432,7 @@ function Dashboard({ me,meta,dname }: ViewProps) {
     ['Pending review', c('submitted'), 'vio', 'M9 11l3 3 8-8M20 12v7a2 2 0 01-2 2H6a2 2 0 01-2-2V7a2 2 0 012-2h9'], ['Changes requested', c('not_done'), 'bad', 'M12 8v5M12 17h.01M10.3 3.9L2.4 18a2 2 0 001.7 3h15.8a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z']];
   return <>
     <div className="hero"><h2>{greet}, {me.name.split(' ')[0]}</h2><p>{rows.filter(r=>r.check_in).length} of {rows.length} employees have checked in today · {c('submitted')} task{c('submitted') === 1 ? '' : 's'} waiting for review</p></div>
-    {me.hr&&<ProposalQueue review/>}
+
     <div className="card"><div className="head"><h2>{me.hr?'Company attendance':'Work locations'}</h2><span className="mute">Assigned locations</span></div>
       <div className="row"><strong>{meta.users.filter(u=>u.role!=='admin'&&!u.remote).length} in office</strong>
       <strong>{meta.users.filter(u=>u.remote).length} working from home</strong>{meta.users.filter(u=>u.remote).map(u=>u.name).join(', ')}</div></div>
@@ -540,7 +530,7 @@ function Work({ me, meta, dname }: ViewProps) {
     <div className="card"><div className="head"><h2>Propose work</h2>
       <button className="b ghost sm" onClick={()=>assign({mode:'goal',propose:'yes'})}>+ Goal</button>
       <button className="b sm" onClick={()=>assign({propose:'yes'})}>+ Task</button></div>
-      <span className="mute">New work needs approval from Admin or HR &amp; Finance.</span></div>
+      <span className="mute">New work needs approval from an administrator.</span></div>
     {assignment&&plans&&<Assignment initial={assignment} records={[]} meta={meta} projects={plans} goals={goals} close={()=>assign(null)} saved={()=>{assign(null);reload()}}/>}
     <ProposalQueue/>
     <div className="card"><h2>Department goals</h2><GoalList goals={goals}/></div><div className="card"><h2>My tasks</h2><TaskTable list={tasks} mine onChange={reload} /></div></>;
@@ -750,7 +740,7 @@ function Setup({ me, meta, dname, refreshMeta }: ViewProps) {
       <label className="f">Full name<input required value={uf.name} onChange={e => setUf({ ...uf, name: e.target.value })} /></label>
       <label className="f">Employee ID<input required={uf.role==='admin'} autoComplete="off" placeholder={uf.role==='admin'?'Used to sign in':idPrefix(uf.role)+'… (auto)'} value={uf.username} onChange={e => setUf({ ...uf, username: e.target.value })} /></label>
       <label className="f">Password<input required type="password" minLength={15} maxLength={128} autoComplete="new-password" placeholder="15–128 characters" value={uf.password} onChange={e => setUf({ ...uf, password: e.target.value })} /></label>
-      <label className="f">Role<select value={uf.role} onChange={e => setUf({ ...uf, role: e.target.value })}><option value="worker">Employee</option><option value="manager">Manager</option><option value="hr">HR &amp; Finance</option><option value="admin">Administrator</option></select></label>
+      <label className="f">Role<select value={uf.role} onChange={e => setUf({ ...uf, role: e.target.value })}><option value="worker">Employee</option><option value="manager">Manager (employee access)</option><option value="hr">HR attendance</option><option value="admin">Administrator</option></select></label>
       {uf.role !== 'admin' && <label className="f">Department<select required disabled={!meta.departments.length} value={uf.dept_id} onChange={e => setUf({ ...uf, dept_id: e.target.value })}>
         <option value="">{meta.departments.length ? 'Choose…' : 'None yet'}</option>{meta.departments.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}</select></label>}
       {uf.role !== 'admin' && <label className="f">Shift<select value={uf.shift_id} onChange={e => setUf({ ...uf, shift_id: e.target.value })}><option value="">Standard times</option>{meta.shifts.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</select></label>}
@@ -868,13 +858,13 @@ function Employees({me,meta,dname,refreshMeta}:ViewProps) {
   }
   return <>
     {me.role==='admin'&&<div className="card"><h2>Department access</h2>
-      <p>HR &amp; Finance managers can manage employee onboarding, attendance, leave requests and Accounts &amp; GST. Marketing employees manage the content calendar. Tech employees see their projects and deadlines.</p>
-      <span className="mute">Use the HR &amp; Finance access checkbox beside a manager to grant or revoke access.</span></div>}
+      <p>Managers use the employee dashboard with standard employee permissions. HR accounts have attendance and account settings only.</p>
+      <span className="mute">Enable HR attendance access for a manager to replace employee access. Only administrators can manage accounts, finance and approvals.</span></div>}
     <div className="card"><h2>Add an employee</h2>
       <p className="mute">The sign-in ID will start with <strong>{idPrefix(access)}</strong> and appear here after creation.</p>
       <form className="fields" onSubmit={enroll}>
         {me.role==='admin'&&<label className="f">Account role<select value={access} onChange={e=>setAccess(e.target.value)}>
-          <option value="worker">Employee</option><option value="manager">Manager</option><option value="hr">HR &amp; Finance</option>
+          <option value="worker">Employee</option><option value="manager">Manager (employee access)</option><option value="hr">HR attendance</option>
         </select></label>}
         <label className="f">Full name<input name="name" required /></label>
         <label className="f">Department<select required name="dept_id">{meta.departments.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}</select></label>
@@ -891,7 +881,7 @@ function Employees({me,meta,dname,refreshMeta}:ViewProps) {
         <td>{(u.role==='worker'||(u.role==='manager'&&me.role==='admin')) && <label><input type="checkbox" checked={u.role==='worker'?u.remote:u.hr} onChange={async e=>{
           const value=e.target.checked;
           try {await api('users/mode',{id:u.id,remote:value,hr:value});await refreshMeta()}catch(error){setMessage(msgOf(error))}
-        }}/>{u.role==='worker'?' Work from home':' HR & Finance access'}</label>}{me.role==='admin'&&u.id!==me.id&&<button className='icon-btn remove' aria-label={'Delete '+u.name} onClick={()=>del('user',u.id,'Delete '+u.name+' and their attendance, leave, payroll and task records?')}><Ico d={TRASH}/></button>}</td></tr>)}</tbody></table>
+        }}/>{u.role==='worker'?' Work from home':' HR attendance access'}</label>}{me.role==='admin'&&u.id!==me.id&&<button className='icon-btn remove' aria-label={'Delete '+u.name} onClick={()=>del('user',u.id,'Delete '+u.name+' and their attendance, leave, payroll and task records?')}><Ico d={TRASH}/></button>}</td></tr>)}</tbody></table>
     </div>
   </>
 }
@@ -1016,7 +1006,7 @@ function Ledger(){
 
 function MemberPicker({meta,selected,onChange}:{meta:Meta;selected:number[];onChange:(ids:number[])=>void}){
   const [query,setQuery]=useState('');
-  const people=meta.users.filter(p=>p.role!=='admin');
+  const people=meta.users.filter(p=>p.role!=='admin'&&!p.hr);
   return <fieldset className="members"><legend>Assign to {selected.length?' · '+selected.length:''}</legend>
     {people.length>6&&<input type="search" placeholder="Find an employee" value={query} onChange={e=>setQuery(e.target.value)}/>}
     {!people.length&&<span>Add an employee in the Employees section first.</span>}

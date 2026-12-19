@@ -39,7 +39,7 @@ export function Editor({item,records,meta,me,close,saved}:{item:Entry;records:En
  const [business,setBusiness]=useState(item.fields.business||'');
  const [error,setError]=useState(''),[busy,setBusy]=useState(false);
  const project=kind==='Project',finance=kind==='Forecast'||kind==='Actual',report=kind==='Daily report';
- const employees=meta.users.filter(u=>u.role!=='admin');
+ const employees=meta.users.filter(u=>u.role!=='admin'&&!u.hr);
  const options=(name:string)=>records.filter(e=>e.kind===name&&(name!=='Vertical'||e.fields.business===business)).map(e=><option key={e.id} value={e.id}>{e.title}</option>);
  async function submit(ev:FormEvent<HTMLFormElement>){
   ev.preventDefault();setBusy(true);setError('');
@@ -64,7 +64,7 @@ export function Editor({item,records,meta,me,close,saved}:{item:Entry;records:En
       <option value="">Profile only · no login</option>{meta.users.map(u=><option key={u.id} value={u.id}>{u.name} · {u.username}</option>)}</select></label>}
     {(project||(report&&me.role==='admin'))&&<label>{project?'Owner':'Employee'}<select name="owner" required defaultValue={project?item.fields.owner:item.owner} disabled={report&&!!item.id}>
       {project&&<><option value="0">{me.name} (Admin)</option>
-       <optgroup label="Team profiles">{records.filter(r=>r.kind==='Team profile').map(r=><option key={r.id} value={'profile-'+r.id}>{r.title} · {r.fields.job}</option>)}</optgroup></>}{employees.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>}
+       <optgroup label="Team profiles">{records.filter(r=>r.kind==='Team profile'&&!meta.users.some(u=>u.hr&&u.id===Number(r.fields.link))).map(r=><option key={r.id} value={'profile-'+r.id}>{r.title} · {r.fields.job}</option>)}</optgroup></>}{employees.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>}
     {project&&<><fieldset className="members wide projectDepartments"><legend>Departments</legend>
       {meta.departments.map(d=><label key={d.id}><input type="checkbox" name="dept_id" value={d.id} defaultChecked={item.departments?.includes(d.id)??String(d.id)===item.fields.dept_id}/>{d.name}</label>)}
     </fieldset>
@@ -88,7 +88,7 @@ export function Reports({me,meta}:{me:Me;meta:Meta}){
  const [day,select]=useState(today()),[edit,open]=useState<Entry|null>(null);
  const admin=me.role==='admin';
  const reports=rows?.filter(r=>r.kind==='Daily report'&&r.day===day)||[];
- const waiting=meta.users.filter(u=>u.role!=='admin'&&!reports.some(r=>r.owner===u.id));
+ const waiting=meta.users.filter(u=>u.role!=='admin'&&!u.hr&&!reports.some(r=>r.owner===u.id));
  return <div className="desk">
   <section className="panel"><div className="deskHeading"><DaySelect day={day} select={select}/>{(admin||!reports.length)&&<button className="b" onClick={()=>open(blank('Daily report',day))}>+ Report</button>}</div>
     <h2>Daily reports · due by {me.config.reportDue} IST</h2>
@@ -138,10 +138,10 @@ export function Assignment({meta,goals,close,saved,records,projects,initial}:{me
       <label>Finish by<input required type="date" name="end_date" key={project?.id} defaultValue={project?.due&&project.due>=today()?project.due:''}/></label></>:
      <>
      <label>Due date<input type="date" name="due" key={goal?.id} defaultValue={goal?.end_date||''}/></label></>}
-    {proposing?<p className="wide mute">Assigned to you after Admin or HR &amp; Finance approval. The reviewer sets the priority.</p>:<>
+    {proposing?<p className="wide mute">Assigned to you after administrator approval. The reviewer sets the priority.</p>:<>
     <label>Priority<select name="priority" defaultValue="important"><option value="urgent">Urgent</option><option value="very_important">Very important</option><option value="important">Important</option><option value="less_important">Less important</option><option value="optional">Optional</option></select></label>
     <fieldset className="members wide"><legend>Assign to employees</legend>
-     {meta.users.filter(u=>u.role!=='admin').map(u=><label key={u.id}><input type="checkbox" name="members" value={u.id}/>{u.name} · {records.find(p=>p.kind==="Team profile"&&p.fields.link===String(u.id))?.fields.job||meta.departments.find(d=>d.id===u.dept_id)?.name}</label>)}
+     {meta.users.filter(u=>u.role!=='admin'&&!u.hr).map(u=><label key={u.id}><input type="checkbox" name="members" value={u.id}/>{u.name} · {records.find(p=>p.kind==="Team profile"&&p.fields.link===String(u.id))?.fields.job||meta.departments.find(d=>d.id===u.dept_id)?.name}</label>)}
     </fieldset></>}
     <label className="wide">Assignment notes (optional)<textarea name="instructions" rows={3} maxLength={3000} placeholder="Key details, links or instructions for the team"/></label>
     <ResourcePicker value={draft} change={change}/>

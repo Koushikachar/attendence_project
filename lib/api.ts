@@ -93,26 +93,33 @@ async function getUser(req: Request): Promise<SessionUser | null> {
   if (!row) return null;
   const { seen, ...u } = row;
   if (Date.now() - seen > 30e3) await run('UPDATE sessions SET seen=? WHERE token=?', Date.now(), t); // heartbeat = online (online window is 2 min)
+  // Keep existing manager IDs and titles, but give them employee permissions.
+  if(u.role==='manager'&&!u.hr)u.role='worker';
   return u;
 }
 
 
-// HR and Finance are a single administrator-assigned role. Department names alone never grant financial access.
-const finance = (u:SessionUser) => u.role==='admin' || (u.role==='manager' && u.hr);
+const finance = (u:SessionUser) => u.role==='admin';
+const attendanceAccess = (u:SessionUser) => u.role==='admin'||u.hr;
+const hrRoutes = new Set([
+  'GET /api/me','GET /api/meta','POST /api/logout','POST /api/login',
+  'POST /api/password','POST /api/sessions/revoke',
+  'GET /api/today','GET /api/register','GET /api/attendance','GET /api/report',
+  'GET /api/selfie','POST /api/selfie/remove','POST /api/checkin','POST /api/checkout',
+  'POST /api/early','POST /api/early/decide'
+]);
 const marketing = (u:SessionUser) => u.role==='admin' || u.department?.trim().toLowerCase()==='marketing';
 const canManagePlan = (u:SessionUser,p:{kind:string;dept_id:number}) =>
   p.kind==='post' ? marketing(u) && (u.role==='admin'||u.dept_id===p.dept_id) : sameDept(u,p);
 
 async function scopeUsers(u: SessionUser): Promise<Staff[]> {
   const cols = 'id,name,role,dept_id,created,salary,shift_id,phone';
-  if (finance(u)) return all(`SELECT ${cols} FROM users WHERE role!='admin' ORDER BY name`);
-  if (u.role === 'manager') return all(`SELECT ${cols} FROM users WHERE dept_id=? AND role!='admin' ORDER BY name`, u.dept_id);
+  if (attendanceAccess(u)) return all(`SELECT ${cols} FROM users WHERE role!='admin' ORDER BY name`);
   return all(`SELECT ${cols} FROM users WHERE id=?`, u.id);
 }
 const canSee = async (u: SessionUser, id: number) => (await scopeUsers(u)).some(x => x.id === id);
 
-/** Admins act on everything, managers on their own department. */
-const sameDept = (u: SessionUser, r: { dept_id: number | null }) => u.role === 'admin' || (u.role === 'manager' && u.dept_id === r.dept_id);
+const sameDept = (u: SessionUser, _record: { dept_id: number | null }) => u.role === 'admin';
 
 // Count days in [from,to] for one user. Sundays are holidays; today only counts once decided. Overtime = time past shift end.
 async function summarize(user: { id: number; created: string }, from: string, to: string, now: Date, rule: Windows): Promise<Summary> {
@@ -160,7 +167,9 @@ const place = async (lat: number | null, lng: number | null, acc: number | null)
 };
 const locs = async (r?: AttendanceRow): Promise<Places> => !r ? {} : { in_loc: await place(r.in_lat, r.in_lng, r.in_acc), out_loc: await place(r.out_lat, r.out_lng, r.out_acc) };
 const notify = (uid: number, text: string) => run('INSERT INTO notifications(user_id,text) VALUES(?,?)', uid, text);
-const notifyBosses = async (deptId: number | null, text: string, exceptId: number, includeHR=true) => { for (const x of await all<{ id: number }>("SELECT id FROM users WHERE (role='admin' OR (role='manager' AND (dept_id=? OR (hr AND ?)))) AND id!=?", deptId,includeHR,exceptId)) await notify(x.id, text); };
+const notifyAdmins = async (text:string,exceptId:number) => {
+  await run("INSERT INTO notifications(user_id,text) SELECT id,? FROM users WHERE role='admin' AND id!=?",text,exceptId);
+};
 
 // Repeating tasks create themselves, once a day, the first time anyone loads tasks or the board.
 async function runRecurring() {
@@ -266,7 +275,7 @@ async function taskParent(q:Query,u:SessionUser,b:Body){
   need(!b.project_id||+b.project_id===projectId,'Choose a goal in this project');
   const [plan]=await q("SELECT * FROM plans WHERE kind='project' AND id=? AND NOT finished FOR SHARE",projectId);
   need(plan,'Choose an active project');
-  allow(sameDept(u,plan)||(u.role==='manager'&&plan.details.departments?.includes(u.dept_id)));
+  allow(sameDept(u,plan));
   return {goal,projectId};
 }
 function assignmentNotes(b:Body) {
@@ -279,7 +288,7 @@ async function recipients(q:Query,u:SessionUser,b:Body,required=false) {
   need(Array.isArray(input) && input.every(Number.isSafeInteger),'Select employees');
   const ids=[...new Set<number>(input)];
   need(!required || ids.length,'Select at least one person');
-  const people=await q<{id:number;dept_id:number}>("SELECT id,dept_id FROM users WHERE id=ANY(?::int[]) AND role!='admin'",ids);
+  const people=await q<{id:number;dept_id:number}>("SELECT id,dept_id FROM users WHERE id=ANY(?::int[]) AND role!='admin' AND NOT hr",ids);
   allow(people.length===ids.length && people.every(p=>sameDept(u,p)));
   return people;
 }
@@ -333,7 +342,7 @@ async function proposalParent(q:Query,goal:boolean,parent:number,author:number){
   const [record]=await q(`SELECT p.id AS project_id,p.dept_id AS project_dept,a.dept_id AS author_dept,g.end_date
     FROM users a JOIN plans p ON p.kind='project' AND NOT p.finished
     LEFT JOIN goals g ON g.project_id=p.id AND g.id=?
-    WHERE a.id=? AND a.role='worker' AND ${goal?
+    WHERE a.id=? AND a.role!='admin' AND NOT a.hr AND ${goal?
       "(p.id=? AND (a.dept_id=p.dept_id OR a.id=ANY(p.members) OR (p.details->'departments') @> jsonb_build_array(a.dept_id)))":
       "(g.id=? AND (a.dept_id=g.dept_id OR a.id=ANY(g.members) OR (p.details->'departments') @> jsonb_build_array(a.dept_id)))"}
     FOR SHARE OF p,a`,parent,author,parent);
@@ -371,7 +380,7 @@ const routes: Record<string, Handler> = {
     await run('DELETE FROM sessions WHERE user_id=? AND token<>?',u.id,getSid(req));
     return {ok:true};
   },
-  'GET /api/me': async (req, res, u): Promise<Me> => ({ ...u, finance:finance(u),marketing:marketing(u),technology:/^(tech|technology|engineering|it)$/i.test(u.department?.trim()||""),config: { ...(await myWindows(u)), reportDue:await setting('report_due')||plannerDefaults.report_due,focusMinutes:Number(await setting('focus_minutes')||plannerDefaults.focus_minutes),priorityLimit:Number(await setting('priority_limit')||plannerDefaults.priority_limit),locationRequired:await locationRequired(u),strict:await selfieRequired(u),gps:!u.remote&&!!(await setting('office_lat'))&&!!(await setting('office_lng')) } }),
+  'GET /api/me': async (req, res, u): Promise<Me> => ({ ...u, finance:finance(u),marketing:!u.hr&&marketing(u),technology:!u.hr&&/^(tech|technology|engineering|it)$/i.test(u.department?.trim()||""),config: { ...(await myWindows(u)), reportDue:await setting('report_due')||plannerDefaults.report_due,focusMinutes:Number(await setting('focus_minutes')||plannerDefaults.focus_minutes),priorityLimit:Number(await setting('priority_limit')||plannerDefaults.priority_limit),locationRequired:await locationRequired(u),strict:await selfieRequired(u),gps:!u.remote&&!!(await setting('office_lat'))&&!!(await setting('office_lng')) } }),
 
   'POST /api/checkin': async (req, res, u, b) => {
     allow(u.role !== 'admin');
@@ -412,13 +421,13 @@ const routes: Record<string, Handler> = {
     const reason = String(b.reason || '').trim().slice(0, 200);
     need(reason, 'Write a reason.');
     await run("UPDATE attendance SET early_reason=?, early_status='pending' WHERE user_id=? AND date=?", reason, u.id, d);
-    await notifyBosses(u.dept_id, `${u.name} asks to leave early today: ${reason}`, u.id);
+    await notifyAdmins(`${u.name} asks to leave early today: ${reason}`, u.id);
     return { ok: true };
   },
   'POST /api/early/decide': async (req, res, u, b) => {
     const x = await one("SELECT id,dept_id FROM users WHERE id=? AND role!='admin'", +b.user_id);
     need(x, 'Employee not found');
-    allow(x.id !== u.id && (finance(u) || (u.role === 'manager' && u.dept_id === x.dept_id)));
+    allow(x.id !== u.id && attendanceAccess(u));
     const d = workDate(new Date(), await ruleFor(x.id));
     const r = await one<AttendanceRow>("SELECT * FROM attendance WHERE user_id=? AND date=? AND early_status='pending'", x.id, d);
     need(r, 'No pending request.');
@@ -435,7 +444,7 @@ const routes: Record<string, Handler> = {
     const out: TodayRow[] = [];
     for (const x of await scopeUsers(u)) {
       const d = workDate(now, rules(x)), r = recs[x.id + d];
-      out.push({ id: x.id, date: d, name: x.name, dept_id: x.dept_id, phone: u.role === 'worker' ? undefined : x.phone, check_in: r?.check_in || null, check_out: r?.check_out || null, selfie: !!r?.has_selfie, early: r?.early_status ? { status: r.early_status, reason: r.early_reason } : null,
+      out.push({ id: x.id, date: d, name: x.name, dept_id: x.dept_id, phone: u.role === 'admin' ? x.phone : undefined, check_in: r?.check_in || null, check_out: r?.check_out || null, selfie: !!r?.has_selfie, early: r?.early_status ? { status: r.early_status, reason: r.early_reason } : null,
         status: isOff(d) ? 'holiday' : dayStatus(r, d, now, rules(x)), online: on.has(x.id), ...(await locs(r)) });
     }
     return out;
@@ -515,7 +524,7 @@ const routes: Record<string, Handler> = {
     departments: await all('SELECT * FROM departments ORDER BY name'),
     shifts: await all('SELECT * FROM shifts ORDER BY start_time'),
     users: u.role === 'worker' ? [] : (await all<UserInfo>('SELECT id,name,coalesce(d2h_id,username) AS username,role,dept_id,hr,remote,salary,shift_id,phone FROM users ORDER BY name'))
-      .filter(x => u.role === 'admin' || (u.hr && x.role!=='admin') || x.dept_id === u.dept_id).map(x => u.role === 'admin' ? x : { ...x, salary: undefined }),
+      .filter(x => u.role === 'admin' || (u.hr && x.role!=='admin') || x.dept_id === u.dept_id).map(x => u.role === 'admin' ? x : { ...x, salary: undefined,phone:null,username:'' }),
   }),
   'POST /api/departments': async (req, res, u, b) => {
     allow(u.role === 'admin');
@@ -524,7 +533,7 @@ const routes: Record<string, Handler> = {
     return { ok: true };
   },
   'POST /api/users': async (req, res, u, b) => {
-    allow(u.role === 'admin' || (u.hr && b.role === 'worker' && !+b.salary));
+    allow(u.role === 'admin');
     b.username=String(b.username||'').trim();
     if (!b.username && (b.role==='worker'||b.role==='manager')){
       const prefix=b.role==='worker'?'D2H-':b.hr===true?'D2H-HR-':'D2H-MGR-';
@@ -546,7 +555,7 @@ const routes: Record<string, Handler> = {
   },
   'POST /api/users/mode': async (req,res,u,b) => {
     const target = await one("SELECT dept_id,role FROM users WHERE id=?", +b.id);
-    allow(target && (u.role === 'admin' || (u.hr && target.role==='worker')));
+    allow(target && u.role === 'admin');
     if (target.role === 'manager') {
       allow(u.role === 'admin');
       need(typeof b.hr==='boolean','Choose HR access');
@@ -642,7 +651,7 @@ const routes: Record<string, Handler> = {
     return { ok: true };
   },
   'POST /api/selfie/remove': async (req,res,u,b) => {
-    allow(finance(u));
+    allow(attendanceAccess(u));
     const uid=Number(b.user_id);
     need(Number.isSafeInteger(uid) && DATE.test(b.date),'Select an employee and date.');
     allow(await canSee(u,uid));
@@ -663,7 +672,6 @@ const routes: Record<string, Handler> = {
   'GET /api/leaves': async (req, res, u): Promise<Leaves> => {
     const base = 'SELECT l.*, a.name AS person, a.dept_id FROM leaves l JOIN users a ON a.id=l.user_id';
     const rows: Omit<LeaveRequest, 'used'>[] = finance(u) ? await all(base + ' ORDER BY l.id DESC')
-      : u.role === 'manager' ? await all(base + ' WHERE a.dept_id=? ORDER BY l.id DESC', u.dept_id)
       : await all(base + ' WHERE l.user_id=? ORDER BY l.id DESC', u.id);
     const allowance = +(await setting('leave_allowance'));
     const out: LeaveRequest[] = [];
@@ -682,7 +690,7 @@ const routes: Record<string, Handler> = {
     if (b.type === 'paid') need(days <= +(await setting('leave_allowance')) - await usedPaid(u.id), 'not enough paid leave left');
     await run('INSERT INTO leaves(user_id,from_date,to_date,days,type,reason,created) VALUES(?,?,?,?,?,?,?)',
       u.id, b.from_date, b.to_date, days, b.type, String(b.reason || '').slice(0, 300), ymd(new Date()));
-    await notifyBosses(u.dept_id, `${u.name} asked for ${days} day(s) of ${b.type} leave (${b.from_date} to ${b.to_date})`, u.id);
+    await notifyAdmins(`${u.name} asked for ${days} day(s) of ${b.type} leave (${b.from_date} to ${b.to_date})`, u.id);
     return { ok: true };
   },
   'POST /api/leaves/cancel': async (req, res, u, b) => {
@@ -692,9 +700,10 @@ const routes: Record<string, Handler> = {
     return { ok: true };
   },
   'POST /api/leaves/decide': async (req, res, u, b) => {
+    allow(u.role==='admin');
     const l = await one('SELECT l.*, a.dept_id FROM leaves l JOIN users a ON a.id=l.user_id WHERE l.id=?', +b.id);
     need(l, 'no such request'); need(l.status === 'pending', 'already decided');
-    allow(l.user_id !== u.id && (finance(u) || (u.role === 'manager' && u.dept_id === l.dept_id)));
+    allow(l.user_id !== u.id);
     if (b.approve) {
       if (l.type === 'paid') need(l.days <= +(await setting('leave_allowance')) - (await usedPaid(l.user_id) - l.days), 'not enough paid leave left');
       for (let d = l.from_date; d <= l.to_date; d = addDays(d, 1)) {
@@ -803,7 +812,7 @@ const routes: Record<string, Handler> = {
     const fields=report?{achieved:b.fields?.achieved||'',challenges:b.fields?.challenges||'',tomorrow:b.fields?.tomorrow||''}:b.fields;
     need(fields&&typeof fields==='object'&&!Array.isArray(fields)&&Object.values(fields).every(v=>typeof v==='string'&&v.length<=12000),'Check entry fields');
     const owner=report&&u.role==='admin'?Number(b.owner):u.id;
-    if(report)need(await one("SELECT id FROM users WHERE id=? AND role!='admin'",owner),'Select an employee');
+    if(report)need(await one("SELECT id FROM users WHERE id=? AND role!='admin' AND NOT hr",owner),'Select an employee');
     if(kind==='Schedule'||kind==='Meeting')need(fields.start&&fields.end>fields.start,'End time must follow start time');
     if(kind==='Vertical'||kind==='Team profile')need(fields.business,'Choose a business');
     if(kind==='Team profile'){
@@ -964,7 +973,7 @@ const routes: Record<string, Handler> = {
       await proposalParent(q,goal,parent,u.id);
       await q('INSERT INTO work_proposals(author,kind,parent,title,instructions,start_date,due,files) VALUES(?,?,?,?,?,?,?,?::jsonb)',
         u.id,b.kind,parent,title,assignmentNotes(b),goal?b.start_date:null,due||null,JSON.stringify(validateResources(b)));
-      await q("INSERT INTO notifications(user_id,text) SELECT id,? FROM users WHERE role='admin' OR (role='manager' AND hr)",u.name+' proposed a '+b.kind+' · '+title);
+      await q("INSERT INTO notifications(user_id,text) SELECT id,? FROM users WHERE role='admin'",u.name+' proposed a '+b.kind+' · '+title);
     });
     return {ok:true};
   },
@@ -1020,7 +1029,7 @@ const routes: Record<string, Handler> = {
     await tx(async q=>{
       const [project]=await q("SELECT * FROM plans WHERE id=? AND kind='project' AND NOT finished FOR SHARE",+b.project_id);
       need(project,'Choose an active project');
-      allow(sameDept(u,project)||(u.role==='manager'&&project.details.departments?.includes(u.dept_id)));
+      allow(sameDept(u,project));
       const dept=u.role==='admin'?project.dept_id:u.dept_id;
       const people=await recipients(q,u,b);
       const [created]=await q('INSERT INTO goals(dept_id,title,start_date,end_date,created_by,project_id,members,instructions,priority) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id',dept,b.title.trim(),b.start_date,b.end_date,u.id,project.id,people.map(p=>p.id),assignmentNotes(b),b.priority??'important');
@@ -1032,8 +1041,8 @@ const routes: Record<string, Handler> = {
 
   'GET /api/tasks': async (req, res, u): Promise<Task[]> => {
     await runRecurring();
-    const scope=u.role==='admin'?'':u.role==='manager'?' WHERE t.dept_id=?':' WHERE t.assignee_id=?';
-    const rows=await all<Task>(taskSelect+scope+' ORDER BY '+prioSort+', t.due',...(scope?[u.role==='manager'?u.dept_id:u.id]:[]));
+    const scope=u.role==='admin'?'':' WHERE t.assignee_id=?';
+    const rows=await all<Task>(taskSelect+scope+' ORDER BY '+prioSort+', t.due',...(scope?[u.id]:[]));
     return resourcesFor(rows,'task',u);
   },
   'POST /api/tasks': async (req, res, u, b) => {
@@ -1070,7 +1079,7 @@ const routes: Record<string, Handler> = {
     need((await q("UPDATE tasks SET status='submitted', updated=?, proof=COALESCE(?, proof) WHERE id=? AND status IN ('open','not_done') RETURNING id", ymd(new Date()),proof,t.id)).length,'Already submitted');
     await attach(q,'task',t.id,validateResources(b),true,u.id);
     });
-    await notifyBosses(t.dept_id, `${u.name} submitted for review: ${t.title}`, u.id,false);
+    await notifyAdmins(`${u.name} submitted for review: ${t.title}`, u.id);
     return { ok: true };
   },
   'POST /api/tasks/review': async (req, res, u, b) => {
@@ -1168,7 +1177,7 @@ const routes: Record<string, Handler> = {
     need(t && t.state === 'deleted', 'Nothing to undo.');
     allow(t.by_user === u.id || u.role === 'admin');
     const snapshot:Snapshot=JSON.parse(t.data);
-    if(t.kind==='invoice')allow(finance(u));
+    if(t.kind!=='plan'&&t.kind!=='notification')allow(u.role==='admin');
     if(t.kind==='plan')allow(canManagePlan(u,snapshot.find(([table])=>table==='plans')![1][0] as {kind:string;dept_id:number}));
     await restoreRows(q,snapshot);
     await q("UPDATE trash SET state='restored' WHERE id=?", t.id);
@@ -1201,6 +1210,7 @@ export async function handle(req: Request, pathStr: string): Promise<Response> {
     if (!h) throw new HttpError(404, 'not found');
     const u = await getUser(req);
     if (!u && route !== 'POST /api/login') throw new HttpError(401, 'login required');
+    if(u?.hr)allow(hrRoutes.has(route));
     const upload=['POST /api/goals','POST /api/tasks','POST /api/resources','POST /api/proposals','POST /api/tasks/submit'].includes(route);
     const b=req.method==='POST'?await readBody(req,upload?4200000:route==='POST /api/login'?4096:300000):{};
     out = await h(req, res, u as SessionUser, b, url.searchParams); // null only for login, which ignores it
